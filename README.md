@@ -3,6 +3,8 @@
 [![Docker image](https://github.com/BreathFM/aerolink/actions/workflows/docker.yml/badge.svg)](https://github.com/BreathFM/aerolink/actions/workflows/docker.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-4ccdc9.svg)](LICENSE)
 
+📖 **Documentation: https://breathfm.github.io/aerolink/**
+
 Audio node in Rust for Discord radio bots. It speaks the Lavalink v4 protocol (the part radio bots need), so it is a
 drop-in replacement: in your bot only the node URI and password change. Your existing client keeps working unchanged,
 including reconnect, resume and node failover.
@@ -244,15 +246,17 @@ Images are published to [`ghcr.io/breathfm/aerolink`](https://github.com/orgs/Br
 
 Releases are created from GitHub Actions, similar to `nx release`; no local tooling is needed.
 
-1. Merge your changes into `main` using [Conventional Commits](https://www.conventionalcommits.org) (`feat: …`, `fix: …`, `docs: …`, `perf: …`, `refactor: …`, `chore: …`).
+1. Merge your changes into `main` through a pull request with a [Conventional Commit](https://www.conventionalcommits.org) title (`feat: …`, `fix: …`, `docs: …`, `perf: …`, `refactor: …`, `chore: …`). Pull requests are squash merged, so the title is the commit message.
 2. Open **Actions → Release → Run workflow** and pick `patch`, `minor` or `major`. Choose `custom` and enter a version to set it exactly (e.g. `1.0.0`). Tick *prerelease* for a pre-release.
 3. The workflow then:
    - calculates the next version from the latest `v*` tag,
    - creates the annotated tag `vX.Y.Z` on `main` (no commit; `main` is protected and the version is injected into the image build),
    - runs the tests, builds the image and pushes `X.Y.Z`, `X.Y` and `latest` to GHCR with a build-provenance attestation,
-   - creates the GitHub release. Its notes are generated from the commit messages since the previous tag (via [git-cliff](https://git-cliff.org), configured in `cliff.toml`), grouped into features, fixes, etc., plus the `docker pull` command. There is no `CHANGELOG.md` file; the releases page is the changelog.
+   - creates the GitHub release.
 
-Pushing a `v*` tag by hand also builds and publishes the image, but does not create a release.
+The release notes are generated from the commits since the previous tag (via [git-cliff](https://git-cliff.org), configured in `cliff.toml`), like `nx release`: grouped into features, fixes, performance, refactors, docs and chores, each with its pull request and author, followed by **New contributors** (first pull request ships in this release) and a **Thank you** list, plus the `docker pull` command. There is no `CHANGELOG.md` file; the releases page is the changelog.
+
+Image builds use the GitHub Actions cache, shared between pull requests, `main` and releases. Pushing a `v*` tag by hand also builds and publishes the image, but does not create a release.
 Every push to `main` additionally publishes `latest` and `sha-<commit>`.
 
 ## Troubleshooting
@@ -268,7 +272,7 @@ Every push to `main` additionally publishes `latest` and `sha-<commit>`.
 
 ## Contributing
 
-Issues and pull requests are welcome. Please use Conventional Commit messages (they feed the changelog) and make sure the
+Issues and pull requests are welcome. `main` is protected: changes need one approval and a passing build, and are squash merged. Please use a Conventional Commit title (it feeds the release notes) and make sure the
 tests pass: `docker build --target test .` or `cargo test`. CI runs the same tests on every pull request.
 
 ## License

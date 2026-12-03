@@ -1,18 +1,34 @@
-# git-cliff configuration: GitHub release notes from conventional commits.
+# git-cliff configuration: GitHub release notes from conventional commits, in the style of `nx release`.
+# Run with `--github-repo BreathFM/aerolink` and a GITHUB_TOKEN so pull requests and contributors are resolved.
 [changelog]
-header = "# Changelog\n\nAll notable changes to aerolink are documented here.\n"
+header = ""
 body = """
 {% if version %}\
-## [{{ version | trim_start_matches(pat="v") }}] - {{ timestamp | date(format="%Y-%m-%d") }}
+## {{ version | trim_start_matches(pat="v") }} ({{ timestamp | date(format="%Y-%m-%d") }})
 {% else %}\
 ## Unreleased
 {% endif %}\
 {% for group, commits in commits | group_by(attribute="group") %}
-### {{ group | striptags | trim | upper_first }}
+### {{ group | striptags | trim }}
 {% for commit in commits %}
-- {% if commit.scope %}**{{ commit.scope }}:** {% endif %}{{ commit.message | upper_first }} ([{{ commit.id | truncate(length=7, end="") }}](https://github.com/BreathFM/aerolink/commit/{{ commit.id }}))\
+- {% if commit.scope %}**{{ commit.scope }}:** {% endif %}{{ commit.message | upper_first }}\
+{% if commit.github.pr_number %} ([#{{ commit.github.pr_number }}](https://github.com/BreathFM/aerolink/pull/{{ commit.github.pr_number }})){% endif %}\
+{% if commit.github.username %} by @{{ commit.github.username }}{% endif %}\
 {% endfor %}
+{% endfor %}\
+{% if github.contributors | filter(attribute="is_first_time", value=true) | length != 0 %}
+### 🌱 New contributors
+{% for contributor in github.contributors | filter(attribute="is_first_time", value=true) %}
+- @{{ contributor.username }} made their first contribution\
+{% if contributor.pr_number %} in [#{{ contributor.pr_number }}](https://github.com/BreathFM/aerolink/pull/{{ contributor.pr_number }}){% endif %}
 {% endfor %}
+{% endif %}\
+{% if github.contributors | length != 0 %}
+### ❤️ Thank you
+{% for contributor in github.contributors %}
+- @{{ contributor.username }}
+{% endfor %}
+{% endif %}
 """
 trim = true
 
@@ -23,10 +39,10 @@ tag_pattern = "v[0-9].*"
 sort_commits = "newest"
 commit_parsers = [
   { message = "^chore\\(release\\)", skip = true },
-  { message = "^feat", group = "Features" },
-  { message = "^fix", group = "Bug fixes" },
-  { message = "^perf", group = "Performance" },
-  { message = "^refactor", group = "Refactoring" },
-  { message = "^docs", group = "Documentation" },
-  { message = "^(chore|ci|build|test|style)", group = "Maintenance" },
+  { message = "^feat", group = "<!-- 0 -->🚀 Features" },
+  { message = "^fix", group = "<!-- 1 -->🩹 Fixes" },
+  { message = "^perf", group = "<!-- 2 -->⚡ Performance" },
+  { message = "^refactor", group = "<!-- 3 -->💅 Refactors" },
+  { message = "^docs", group = "<!-- 4 -->📖 Documentation" },
+  { message = "^(chore|ci|build|test|style)", group = "<!-- 5 -->🏡 Chore" },
 ]

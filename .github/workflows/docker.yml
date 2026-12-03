@@ -89,7 +89,7 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.licenses=MIT
 
-      - name: Build and push image
+      - name: Build image (pushed only outside pull requests)
         id: push
         uses: docker/build-push-action@v6
         with:

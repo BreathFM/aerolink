@@ -100,11 +100,15 @@ jobs:
           ref: v${{ needs.prepare.outputs.version }}
           fetch-depth: 0
 
+      # Notes are generated from the commits since the previous tag; with the GitHub integration they list
+      # pull requests, authors, new contributors and everyone to thank, like `nx release`.
       - name: Release notes
         uses: orhun/git-cliff-action@v4
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         with:
           config: cliff.toml
-          args: --latest --strip header --output RELEASE_NOTES.md
+          args: --latest --strip header --github-repo ${{ github.repository }} --output RELEASE_NOTES.md
 
       - name: Create release
         env:
