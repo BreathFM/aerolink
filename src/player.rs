@@ -130,7 +130,7 @@ impl Player {
 
         if let Some(volume) = update.volume {
             if volume > 1000 {
-                return Err(ApiError::bad_request("volume muss zwischen 0 und 1000 liegen"));
+                return Err(ApiError::bad_request("volume must be between 0 and 1000"));
             }
             inner.volume = volume;
             let target = inner.track.as_ref().map(|active| (active.variant, active.target_kbps));
@@ -210,7 +210,7 @@ impl Player {
         let player = Arc::downgrade(self);
         tokio::spawn(async move {
             if let Err(e) = connect.await {
-                warn!("Voice-Verbindung fehlgeschlagen: {e}");
+                warn!("Voice connection failed: {e}");
                 if let Some(player) = player.upgrade() {
                     player.connected.store(false, Ordering::Relaxed);
                     player.emit(event(
@@ -284,7 +284,7 @@ impl Player {
 
     async fn start_track(self: &Arc<Self>, inner: &mut Inner, info: TrackInfo) {
         let Some(url) = info.uri.clone() else {
-            self.fail_track(&info, "Track hat keine URI");
+            self.fail_track(&info, "Track has no URI");
             return;
         };
 
@@ -300,7 +300,7 @@ impl Player {
         };
 
         let active = self.launch(inner, info.clone(), sub, variant, target_kbps);
-        info!(guild = self.guild_id, volume = inner.volume, step = variant.step, kbps = variant.kbps, "Track gestartet");
+        info!(guild = self.guild_id, volume = inner.volume, step = variant.step, kbps = variant.kbps, "Track started");
         self.emit(event("TrackStartEvent", self.guild_id, json!({ "track": track_json(&info) })));
         inner.track = Some(active);
     }
@@ -520,11 +520,11 @@ impl EventHandler for DriverEvents {
         match ctx {
             EventContext::DriverConnect(_) | EventContext::DriverReconnect(_) => {
                 player.connected.store(true, Ordering::Relaxed);
-                info!(guild = player.guild_id, "Voice verbunden");
+                info!(guild = player.guild_id, "Voice connected");
             }
             EventContext::DriverDisconnect(data) => {
                 player.connected.store(false, Ordering::Relaxed);
-                info!(guild = player.guild_id, reason = ?data.reason, "Voice getrennt");
+                info!(guild = player.guild_id, reason = ?data.reason, "Voice disconnected");
                 if let Some(reason) = data.reason {
                     let (code, by_remote) = match reason {
                         DisconnectReason::WsClosed(Some(code)) => (code as u16, true),

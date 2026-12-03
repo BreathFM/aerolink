@@ -179,13 +179,13 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
 
 async fn drain(State(state): State<Arc<AppState>>) -> Json<Value> {
     state.draining.store(true, Ordering::Relaxed);
-    info!("Drain-Modus aktiviert");
+    info!("Drain mode enabled");
     Json(json!({ "draining": true }))
 }
 
 async fn undrain(State(state): State<Arc<AppState>>) -> Json<Value> {
     state.draining.store(false, Ordering::Relaxed);
-    info!("Drain-Modus deaktiviert");
+    info!("Drain mode disabled");
     Json(json!({ "draining": false }))
 }
 
@@ -236,7 +236,7 @@ async fn probe(state: &AppState, url: &str) -> Result<TrackInfo, String> {
         .await
         .map_err(|e| format!("Verbindung fehlgeschlagen: {e}"))?;
     if !response.status().is_success() {
-        return Err(format!("Stream antwortet mit HTTP {}", response.status()));
+        return Err(format!("Stream responded with HTTP {}", response.status()));
     }
     let header = |name: &str| {
         response
@@ -326,7 +326,7 @@ async fn update_player(
         Some(player) => player,
         None => {
             if state.draining.load(Ordering::Relaxed) {
-                return error_response(StatusCode::SERVICE_UNAVAILABLE, "Node nimmt keine neuen Player an", &path);
+                return error_response(StatusCode::SERVICE_UNAVAILABLE, "Node does not accept new players", &path);
             }
             let player = Player::new(
                 guild,
@@ -370,7 +370,7 @@ async fn websocket(State(state): State<Arc<AppState>>, headers: HeaderMap, ws: W
     let client = headers.get("client-name").and_then(|v| v.to_str().ok()).unwrap_or("unknown").to_string();
 
     if state.draining.load(Ordering::Relaxed) && resume_id.as_deref().and_then(|id| find_session(&state, id)).is_none() {
-        return error_response(StatusCode::SERVICE_UNAVAILABLE, "Node nimmt keine neuen Sitzungen an", "/v4/websocket");
+        return error_response(StatusCode::SERVICE_UNAVAILABLE, "Node does not accept new sessions", "/v4/websocket");
     }
 
     ws.on_upgrade(move |socket| run_socket(state, socket, user_id, resume_id, client))
@@ -391,7 +391,7 @@ async fn run_socket(state: Arc<AppState>, mut socket: WebSocket, user_id: u64, r
         state.sessions.insert(session.id.clone(), session.clone());
         session
     });
-    info!(session = %session.id, resumed, %client, "Client verbunden");
+    info!(session = %session.id, resumed, %client, "Client connected");
 
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     let _ = tx.send(json!({ "op": "ready", "resumed": resumed, "sessionId": session.id }).to_string());
@@ -435,7 +435,7 @@ async fn run_socket(state: Arc<AppState>, mut socket: WebSocket, user_id: u64, r
     let resuming = session.resuming.load(Ordering::Relaxed);
     let timeout = Duration::from_secs(session.resume_timeout_secs.load(Ordering::Relaxed));
     if resuming && !timeout.is_zero() {
-        info!(session = %session.id, "Verbindung verloren, warte {}s auf Resume", timeout.as_secs());
+        info!(session = %session.id, "Connection lost, waiting {}s for resume", timeout.as_secs());
         tokio::spawn(async move {
             tokio::time::sleep(timeout).await;
             if session.generation.load(Ordering::SeqCst) == generation && !session.is_attached() {

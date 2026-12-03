@@ -79,13 +79,13 @@ async fn main() {
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
-            info!("Beende Node …");
+            info!("Shutting down node ...");
             shutdown_state.draining.store(true, Ordering::Relaxed);
             shutdown_state.hub.shutdown();
         })
         .await;
     if let Err(e) = result {
-        error!("Server beendet mit Fehler: {e}");
+        error!("Server exited with error: {e}");
     }
 }
 
