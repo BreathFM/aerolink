@@ -1,0 +1,34 @@
+# Configuration
+
+aerolink is configured with environment variables only.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `NODE_PASSWORD` | – (required) | Password for REST and WebSocket |
+| `NODE_BIND` | `0.0.0.0:2333` | Listen address |
+| `PLAYER_UPDATE_INTERVAL_SECONDS` | `5` | Interval of `playerUpdate` messages |
+| `STATS_INTERVAL_SECONDS` | `60` | Interval of `stats` messages |
+| `TRACK_STUCK_THRESHOLD_MS` | `10000` | Silence from upstream before `TrackStuckEvent` is sent |
+| `OPUS_BITRATE` | `128000` | Bitrate when re-encoding is needed (also for the MP3→Opus conversion) |
+| `STREAM_CUSHION_MS` | `500` | Fixed lead of node-generated streams against source jitter; `0` = no buffer |
+| `OPUS_COMPLEXITY` | `7` | Opus encoder complexity 0–10; higher costs CPU, barely audible improvement above about 6 |
+| `IDLE_INGEST_TIMEOUT_SECONDS` | `15` | Close the upstream connection when nobody listens anymore |
+| `VOLUME_VARIANTS` | `true` | Amplify and encode once per volume level and distribute via passthrough |
+| `SHARED_TRANSCODE` | `true` | Convert MP3/AAC/FLAC to Opus once per stream |
+| `MAX_LATENCY_MS` | `6000` | Upper limit of buffered audio per player; beyond it playback skips to the live position |
+| `STREAM_WARMUP_MS` | `0` | Discard audio right after connecting (drops the Icecast burst) |
+| `ALLOWED_HOSTS` | empty | Comma-separated host names that may resolve to internal addresses |
+| `ALLOW_PRIVATE_HOSTS` | `false` | Disable SSRF protection entirely (not recommended) |
+| `RUST_LOG` | `info,songbird=warn` | Log level |
+
+## SSRF protection
+
+Clients can ask the node to load any `http(s)` URL. To keep that from reaching internal services (loopback, private
+networks, cloud metadata), hosts that resolve to private addresses are rejected. If your stream host legitimately resolves
+to an internal address on your server, allow it explicitly:
+
+```bash
+ALLOWED_HOSTS=stream.example.com
+```
+
+`ALLOW_PRIVATE_HOSTS=true` switches the protection off completely and is not recommended.
