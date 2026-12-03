@@ -94,7 +94,7 @@ services:
       - "2333:2333"
 ```
 
-GitHub Actions builds the image on every push to `master` and publishes it to GHCR
+GitHub Actions builds the image on every push to `main` and publishes it to GHCR
 (tags: `latest`, `x.y.z` for releases, `sha-<commit>`). Check it with `curl http://localhost:2333/v4/health` (returns `200`).
 
 ### 2. Connect your bot
