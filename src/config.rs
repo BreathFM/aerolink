@@ -18,6 +18,8 @@ pub struct Config {
     pub shared_transcode: bool,
     /// Decode/encode once per volume level and pass through, instead of once per player.
     pub volume_variants: bool,
+    /// Volume variants per stream at most; further volumes share the nearest one.
+    pub max_variants_per_stream: usize,
     /// Audio dropped right after connecting (Icecast sends a burst of already played data).
     pub stream_warmup: Duration,
     /// Upper limit of buffered audio per subscriber; beyond it playback skips to the live position.
@@ -26,8 +28,23 @@ pub struct Config {
     pub stream_cushion: Duration,
 }
 
-fn var<T: FromStr>(name: &str, default: T) -> T {
-    env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+/// Reads a variable. An unset or empty one gives the default; a value that does not parse is an error instead of
+/// being replaced silently, so a typo does not go unnoticed.
+fn var<T: FromStr>(name: &str, default: T) -> Result<T, String> {
+    match env::var(name) {
+        Ok(value) if !value.trim().is_empty() => {
+            value.trim().parse().map_err(|_| format!("{name} has an invalid value: {value:?}"))
+        }
+        _ => Ok(default),
+    }
+}
+
+/// Like `var`, for intervals that must not be 0 (a zero interval makes the timer panic).
+fn positive(name: &str, default: u64) -> Result<u64, String> {
+    match var(name, default)? {
+        0 => Err(format!("{name} must be greater than 0")),
+        value => Ok(value),
+    }
 }
 
 impl Config {
@@ -38,20 +55,21 @@ impl Config {
         }
 
         Ok(Self {
-            bind: var("NODE_BIND", "0.0.0.0:2333".parse().expect("valid default")),
+            bind: var("NODE_BIND", "0.0.0.0:2333".parse().expect("valid default"))?,
             password,
-            player_update_interval: Duration::from_secs(var("PLAYER_UPDATE_INTERVAL_SECONDS", 5)),
-            stats_interval: Duration::from_secs(var("STATS_INTERVAL_SECONDS", 60)),
-            track_stuck_threshold: Duration::from_millis(var("TRACK_STUCK_THRESHOLD_MS", 10_000)),
-            opus_bitrate: var("OPUS_BITRATE", 128_000),
-            opus_complexity: var("OPUS_COMPLEXITY", 7),
-            idle_ingest_timeout: Duration::from_secs(var("IDLE_INGEST_TIMEOUT_SECONDS", 15)),
-            allow_private_hosts: var("ALLOW_PRIVATE_HOSTS", false),
-            shared_transcode: var("SHARED_TRANSCODE", true),
-            volume_variants: var("VOLUME_VARIANTS", true),
-            stream_warmup: Duration::from_millis(var("STREAM_WARMUP_MS", 0)),
-            max_latency: Duration::from_millis(var("MAX_LATENCY_MS", 6000)),
-            stream_cushion: Duration::from_millis(var("STREAM_CUSHION_MS", 500)),
+            player_update_interval: Duration::from_secs(positive("PLAYER_UPDATE_INTERVAL_SECONDS", 5)?),
+            stats_interval: Duration::from_secs(positive("STATS_INTERVAL_SECONDS", 60)?),
+            track_stuck_threshold: Duration::from_millis(var("TRACK_STUCK_THRESHOLD_MS", 10_000)?),
+            opus_bitrate: var("OPUS_BITRATE", 128_000)?,
+            opus_complexity: var("OPUS_COMPLEXITY", 7)?,
+            idle_ingest_timeout: Duration::from_secs(var("IDLE_INGEST_TIMEOUT_SECONDS", 15)?),
+            allow_private_hosts: var("ALLOW_PRIVATE_HOSTS", false)?,
+            shared_transcode: var("SHARED_TRANSCODE", true)?,
+            volume_variants: var("VOLUME_VARIANTS", true)?,
+            max_variants_per_stream: var("MAX_VARIANTS_PER_STREAM", 8)?,
+            stream_warmup: Duration::from_millis(var("STREAM_WARMUP_MS", 0)?),
+            max_latency: Duration::from_millis(var("MAX_LATENCY_MS", 6000)?),
+            stream_cushion: Duration::from_millis(var("STREAM_CUSHION_MS", 500)?),
             allowed_hosts: env::var("ALLOWED_HOSTS")
                 .unwrap_or_default()
                 .split(',')

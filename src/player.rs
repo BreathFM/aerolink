@@ -1,7 +1,7 @@
 use std::{
     num::NonZeroU64,
     sync::{
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         Arc, Weak,
     },
     time::{Duration, Instant},
@@ -52,8 +52,11 @@ struct Active {
     ended: Arc<AtomicBool>,
     stuck_reported: bool,
     started: Instant,
-    /// Subscribed form of the stream (volume level and target bitrate; default = base stream).
+    /// Form of the stream this player wants (volume level and target bitrate; default = base stream).
     variant: Variant,
+    /// Form it actually gets. Differs from `variant` when the stream has reached its variant limit; the rest of the
+    /// gain is then applied in the player.
+    served: Variant,
     /// Voice channel bitrate requested by the bot in kbit/s (0 = none).
     target_kbps: u32,
 }
@@ -74,6 +77,15 @@ pub struct Player {
     hub: Arc<StreamHub>,
     cfg: Arc<Config>,
     connected: Arc<AtomicBool>,
+    /// Set when the voice connection failed or Discord closed it. The same voice state must then be applied again
+    /// instead of being skipped as unchanged, otherwise the player stays disconnected for good.
+    voice_stale: Arc<AtomicBool>,
+    /// Incremented for every connect attempt; results of superseded attempts are ignored.
+    voice_attempt: Arc<AtomicU64>,
+    /// Serializes updates. Subscribing to a stream can take seconds; it runs under this lock only, so GET requests and
+    /// `playerUpdate` (which need `inner`) are not held up by it.
+    updates: Mutex<()>,
+    destroyed: AtomicBool,
     inner: Mutex<Inner>,
 }
 
@@ -96,6 +108,10 @@ impl Player {
             hub,
             cfg,
             connected: Arc::new(AtomicBool::new(false)),
+            voice_stale: Arc::new(AtomicBool::new(false)),
+            voice_attempt: Arc::new(AtomicU64::new(0)),
+            updates: Mutex::new(()),
+            destroyed: AtomicBool::new(false),
             inner: Mutex::new(Inner { driver, track: None, volume: 100, paused: false, voice: None, channel_id: "0".into() }),
         });
         player.register_driver_events();
@@ -122,33 +138,39 @@ impl Player {
             debug!(guild = self.guild_id, "Filters are not supported by this node and are ignored");
         }
 
-        let mut inner = self.inner.lock().await;
+        let _updates = self.updates.lock().await;
 
         if let Some(voice) = update.voice {
+            let mut inner = self.inner.lock().await;
             self.connect_voice(&mut inner, voice)?;
         }
 
         if let Some(volume) = update.volume {
             if volume > 1000 {
-                return Err(ApiError::bad_request("volume muss zwischen 0 und 1000 liegen"));
+                return Err(ApiError::bad_request("volume must be between 0 and 1000"));
             }
-            inner.volume = volume;
-            let target = inner.track.as_ref().map(|active| (active.variant, active.target_kbps));
-            match target {
-                // Different volume level: switch to the matching variant (silently, without events)
-                Some((current, kbps)) if current != self.variant_for(volume, kbps) => {
-                    self.switch_variant(&mut inner, self.variant_for(volume, kbps)).await
-                }
-                Some(_) => {
-                    if let Some(active) = &inner.track {
-                        let _ = active.handle.set_volume(self.songbird_volume(volume));
+            let switch_to = {
+                let mut inner = self.inner.lock().await;
+                inner.volume = volume;
+                match inner.track.as_ref().map(|active| (active.variant, active.target_kbps)) {
+                    // Different volume level: switch to the matching variant (silently, without events)
+                    Some((current, kbps)) if current != self.variant_for(volume, kbps) => Some(self.variant_for(volume, kbps)),
+                    Some(_) => {
+                        if let Some(active) = &inner.track {
+                            let _ = active.handle.set_volume(self.songbird_volume(volume, active.variant, active.served));
+                        }
+                        None
                     }
+                    None => None,
                 }
-                None => {}
+            };
+            if let Some(variant) = switch_to {
+                self.switch_variant(variant).await;
             }
         }
 
         if let Some(paused) = update.paused {
+            let mut inner = self.inner.lock().await;
             inner.paused = paused;
             if let Some(active) = &inner.track {
                 let _ = if paused { active.handle.pause() } else { active.handle.play() };
@@ -166,13 +188,15 @@ impl Player {
             };
 
             match target {
-                None => self.stop_track(&mut inner, EndReason::Stopped),
+                None => {
+                    let mut inner = self.inner.lock().await;
+                    self.stop_track(&mut inner, EndReason::Stopped);
+                }
                 Some(info) => {
-                    if no_replace && inner.track.is_some() {
+                    if no_replace && self.inner.lock().await.track.is_some() {
                         return Ok(());
                     }
-                    self.stop_track(&mut inner, EndReason::Replaced);
-                    self.start_track(&mut inner, info).await;
+                    self.start_track(info).await;
                 }
             }
         }
@@ -182,7 +206,7 @@ impl Player {
 
     fn connect_voice(self: &Arc<Self>, inner: &mut Inner, voice: VoiceState) -> Result<(), ApiError> {
         let key = (voice.token.clone(), voice.endpoint.clone(), voice.session_id.clone());
-        if inner.voice.as_ref() == Some(&key) {
+        if inner.voice.as_ref() == Some(&key) && !self.voice_stale.load(Ordering::SeqCst) {
             return Ok(());
         }
         if voice.endpoint.is_empty() || voice.token.is_empty() || voice.session_id.is_empty() {
@@ -206,19 +230,25 @@ impl Player {
 
         inner.voice = Some(key);
         inner.channel_id = channel.to_string();
+        self.voice_stale.store(false, Ordering::SeqCst);
+        let attempt = self.voice_attempt.fetch_add(1, Ordering::SeqCst) + 1;
         let connect = inner.driver.connect(info);
         let player = Arc::downgrade(self);
         tokio::spawn(async move {
             if let Err(e) = connect.await {
-                warn!("Voice-Verbindung fehlgeschlagen: {e}");
-                if let Some(player) = player.upgrade() {
-                    player.connected.store(false, Ordering::Relaxed);
-                    player.emit(event(
-                        "WebSocketClosedEvent",
-                        player.guild_id,
-                        json!({ "code": 4000, "reason": e.to_string(), "byRemote": false }),
-                    ));
+                let Some(player) = player.upgrade() else { return };
+                // A newer voice state replaced this attempt; its failure says nothing about the current connection.
+                if player.voice_attempt.load(Ordering::SeqCst) != attempt {
+                    return;
                 }
+                warn!(guild = player.guild_id, "Voice connection failed: {e}");
+                player.voice_stale.store(true, Ordering::SeqCst);
+                player.connected.store(false, Ordering::Relaxed);
+                player.emit(event(
+                    "WebSocketClosedEvent",
+                    player.guild_id,
+                    json!({ "code": 4000, "reason": e.to_string(), "byRemote": false }),
+                ));
             }
         });
         Ok(())
@@ -228,7 +258,9 @@ impl Player {
         if let Some(active) = inner.track.take() {
             active.reason.store(reason as u8, Ordering::SeqCst);
             // We report the end event ourselves: Songbird's mixer does not run without a voice connection and would never send it.
-            if !active.ended.swap(true, Ordering::SeqCst) {
+            // Like Lavalink, destroying a player ends its track silently (no TrackEndEvent with `cleanup`).
+            let silent = reason == EndReason::Cleanup;
+            if !active.ended.swap(true, Ordering::SeqCst) && !silent {
                 self.emit(event(
                     "TrackEndEvent",
                     self.guild_id,
@@ -249,20 +281,32 @@ impl Player {
         Variant { step, kbps: if useful { target_kbps } else { 0 } }
     }
 
-    /// Volume in the Songbird track: for variants the gain is already in the stream (1.0 allows passthrough).
-    fn songbird_volume(&self, volume: u32) -> f32 {
+    /// Volume in the Songbird track: for variants the gain is already in the stream (1.0 allows passthrough). If the
+    /// player got a nearby variant instead of its own, only the difference is applied here.
+    fn songbird_volume(&self, volume: u32, wanted: Variant, served: Variant) -> f32 {
         if self.cfg.volume_variants && volume != 0 {
-            1.0
+            if wanted.step == served.step {
+                1.0
+            } else {
+                transcode::gain_for_step(wanted.step - served.step)
+            }
         } else {
             volume as f32 / 100.0
         }
     }
 
     /// Starts playback of a subscribed stream in the Songbird driver and attaches the track events.
-    fn launch(self: &Arc<Self>, inner: &mut Inner, info: TrackInfo, sub: Subscription, variant: Variant, target_kbps: u32) -> Active {
+    fn launch(
+        self: &Arc<Self>,
+        inner: &mut Inner,
+        info: TrackInfo,
+        sub: Subscription,
+        (variant, served): (Variant, Variant),
+        target_kbps: u32,
+    ) -> Active {
         let Subscription { source, monitor } = sub;
         let input = Input::Live(LiveInput::Raw(AudioStream { input: Box::new(source) }), None);
-        let mut track = Track::new(input).volume(self.songbird_volume(inner.volume));
+        let mut track = Track::new(input).volume(self.songbird_volume(inner.volume, variant, served));
         if inner.paused {
             track = track.pause();
         }
@@ -279,52 +323,71 @@ impl Player {
         let _ = handle.add_event(Event::Track(TrackEvent::End), handler.clone());
         let _ = handle.add_event(Event::Track(TrackEvent::Error), handler);
 
-        Active { info, handle, monitor, reason, ended, stuck_reported: false, started: Instant::now(), variant, target_kbps }
+        Active { info, handle, monitor, reason, ended, stuck_reported: false, started: Instant::now(), variant, served, target_kbps }
     }
 
-    async fn start_track(self: &Arc<Self>, inner: &mut Inner, info: TrackInfo) {
+    /// Subscribes to the stream without holding `inner`; the previous track keeps playing until the new one is ready.
+    async fn start_track(self: &Arc<Self>, info: TrackInfo) {
         let Some(url) = info.uri.clone() else {
-            self.fail_track(&info, "Track hat keine URI");
+            let mut inner = self.inner.lock().await;
+            self.stop_track(&mut inner, EndReason::Replaced);
+            self.fail_track(&info, "Track has no URI");
             return;
         };
 
         // The bot can append the voice channel bitrate to the URL as a fragment `#br=<kbps>`
         let (url, target_kbps) = split_stream_url(&url);
-        let variant = self.variant_for(inner.volume, target_kbps);
-        let sub = match self.hub.subscribe(&url, variant, true).await {
+        let volume = self.inner.lock().await.volume;
+        let variant = self.variant_for(volume, target_kbps);
+        let served = self.hub.resolve_variant(&url, variant);
+        let subscribed = self.hub.subscribe(&url, served, true).await;
+
+        let mut inner = self.inner.lock().await;
+        if self.destroyed.load(Ordering::SeqCst) {
+            return;
+        }
+        self.stop_track(&mut inner, EndReason::Replaced);
+        let sub = match subscribed {
             Ok(sub) => sub,
             Err(message) => {
                 self.fail_track(&info, &message);
                 return;
             }
         };
-
-        let active = self.launch(inner, info.clone(), sub, variant, target_kbps);
-        info!(guild = self.guild_id, volume = inner.volume, step = variant.step, kbps = variant.kbps, "Track gestartet");
+        // The volume may have changed while subscribing; the next volume update moves it to the right variant.
+        let active = self.launch(&mut inner, info.clone(), sub, (variant, served), target_kbps);
+        info!(guild = self.guild_id, volume = inner.volume, step = variant.step, kbps = variant.kbps, "Track started");
         self.emit(event("TrackStartEvent", self.guild_id, json!({ "track": track_json(&info) })));
         inner.track = Some(active);
     }
 
     /// Switches to the matching variant when the volume changes, without reporting a track end to the client.
-    async fn switch_variant(self: &Arc<Self>, inner: &mut Inner, variant: Variant) {
-        let Some((url, target_kbps)) = inner
-            .track
-            .as_ref()
-            .and_then(|active| active.info.uri.as_deref().map(|uri| (split_stream_url(uri).0, active.target_kbps)))
-        else {
-            return;
+    async fn switch_variant(self: &Arc<Self>, variant: Variant) {
+        let (url, target_kbps, ended) = {
+            let inner = self.inner.lock().await;
+            let Some(active) = inner.track.as_ref() else { return };
+            let Some(uri) = active.info.uri.as_deref() else { return };
+            (split_stream_url(uri).0, active.target_kbps, active.ended.clone())
         };
-        let sub = match self.hub.subscribe(&url, variant, true).await {
+        let served = self.hub.resolve_variant(&url, variant);
+        let sub = match self.hub.subscribe(&url, served, true).await {
             Ok(sub) => sub,
             Err(message) => {
                 warn!(guild = self.guild_id, "Switching variant failed: {message}");
                 return;
             }
         };
+        let mut inner = self.inner.lock().await;
+        // The track ended or was replaced in the meantime: the new subscription is not needed anymore
+        if !inner.track.as_ref().is_some_and(|active| Arc::ptr_eq(&active.ended, &ended)) {
+            return;
+        }
         let Some(old) = inner.track.take() else { return };
         old.ended.store(true, Ordering::SeqCst);
         let _ = old.handle.stop();
-        let active = self.launch(inner, old.info.clone(), sub, variant, target_kbps);
+        let mut active = self.launch(&mut inner, old.info.clone(), sub, (variant, served), target_kbps);
+        // Same track for the client: keep the position running instead of jumping back to 0
+        active.started = old.started;
         inner.track = Some(active);
     }
 
@@ -356,10 +419,10 @@ impl Player {
                 .track
                 .as_mut()
                 .map(|active| {
-                    let hit = !active.stuck_reported && active.monitor.silence() > threshold;
-                    if hit {
-                        active.stuck_reported = true;
-                    }
+                    let silent = active.monitor.silence() > threshold;
+                    let hit = !active.stuck_reported && silent;
+                    // Report again if the stream recovers and later gets stuck once more
+                    active.stuck_reported = silent;
                     hit
                 })
                 .unwrap_or(false);
@@ -385,11 +448,15 @@ impl Player {
             }
         }
 
+        let elapsed = started.map(|s| s.elapsed().as_millis() as u64).unwrap_or(0);
+        let connected = self.connected.load(Ordering::Relaxed);
+        // Songbird's mixer only runs with a voice connection; asking it without one would just wait for the timeout.
         let position = match handle {
-            Some(handle) => match tokio::time::timeout(Duration::from_millis(500), handle.get_info()).await {
+            Some(handle) if connected => match tokio::time::timeout(Duration::from_millis(200), handle.get_info()).await {
                 Ok(Ok(state)) => state.position.as_millis() as u64,
-                _ => started.map(|s| s.elapsed().as_millis() as u64).unwrap_or(0),
+                _ => elapsed,
             },
+            Some(_) => elapsed,
             None => 0,
         };
 
@@ -399,7 +466,7 @@ impl Player {
             "state": {
                 "time": unix_ms(),
                 "position": position,
-                "connected": self.connected.load(Ordering::Relaxed),
+                "connected": connected,
                 "ping": -1,
             },
         })
@@ -447,6 +514,7 @@ impl Player {
     }
 
     pub async fn destroy(&self) {
+        self.destroyed.store(true, Ordering::SeqCst);
         let mut inner = self.inner.lock().await;
         self.stop_track(&mut inner, EndReason::Cleanup);
         inner.driver.leave();
@@ -504,6 +572,14 @@ impl EventHandler for TrackEvents {
                 player.guild_id,
                 json!({ "track": track_json(&self.info), "reason": reason.as_str() }),
             ));
+            // The track ended on its own (stream gone or error): free the slot so the client can start a new one,
+            // also with `noReplace`, and GET no longer reports a dead track.
+            if matches!(reason, EndReason::Finished | EndReason::LoadFailed) {
+                let mut inner = player.inner.lock().await;
+                if inner.track.as_ref().is_some_and(|active| Arc::ptr_eq(&active.ended, &self.ended)) {
+                    inner.track = None;
+                }
+            }
         }
         None
     }
@@ -520,11 +596,18 @@ impl EventHandler for DriverEvents {
         match ctx {
             EventContext::DriverConnect(_) | EventContext::DriverReconnect(_) => {
                 player.connected.store(true, Ordering::Relaxed);
-                info!(guild = player.guild_id, "Voice verbunden");
+                player.voice_stale.store(false, Ordering::SeqCst);
+                info!(guild = player.guild_id, "Voice connected");
             }
             EventContext::DriverDisconnect(data) => {
+                // `Requested` comes from our own connect/leave: a replaced connection must not mark the new one as
+                // disconnected, and on leave the player is going away anyway.
+                if matches!(data.reason, Some(DisconnectReason::Requested)) {
+                    return None;
+                }
                 player.connected.store(false, Ordering::Relaxed);
-                info!(guild = player.guild_id, reason = ?data.reason, "Voice getrennt");
+                player.voice_stale.store(true, Ordering::SeqCst);
+                info!(guild = player.guild_id, reason = ?data.reason, "Voice disconnected");
                 if let Some(reason) = data.reason {
                     let (code, by_remote) = match reason {
                         DisconnectReason::WsClosed(Some(code)) => (code as u16, true),

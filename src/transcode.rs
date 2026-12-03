@@ -11,6 +11,7 @@ use std::{
 };
 
 use bytes::{Buf, Bytes};
+use tracing::debug;
 use opus2::{Application, Bitrate, Channels, Encoder};
 use rubato::{FftFixedInOut, Resampler};
 use symphonia::core::{
@@ -29,6 +30,9 @@ const FRAME_SAMPLES: usize = 960;
 const RESAMPLE_CHUNK: usize = 1024;
 const MAX_PACKET: usize = 4000;
 const READ_TIMEOUT: Duration = Duration::from_secs(20);
+/// Broken packets in a row before the conversion gives up. Single broken frames are normal on live streams after
+/// connection problems; a long run means the data is not what the decoder expects.
+const MAX_CONSECUTIVE_ERRORS: u32 = 250;
 
 /// Blocking reader over the data chunks delivered by the ingest.
 struct ChannelReader {
@@ -43,7 +47,7 @@ impl Read for ChannelReader {
                 Ok(chunk) => self.current = chunk,
                 Err(flume::RecvTimeoutError::Disconnected) => return Ok(0),
                 Err(flume::RecvTimeoutError::Timeout) => {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "keine Daten vom Upstream"))
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "no data from the upstream"))
                 }
             }
         }
@@ -56,7 +60,7 @@ impl Read for ChannelReader {
 
 impl Seek for ChannelReader {
     fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
-        Err(io::Error::new(io::ErrorKind::Unsupported, "Live-Stream"))
+        Err(io::Error::new(io::ErrorKind::Unsupported, "Live stream"))
     }
 }
 
@@ -138,6 +142,7 @@ struct Pipeline {
     encoder: Encoder,
     writer: OggWriter,
     resampler: Option<FftFixedInOut<f32>>,
+    resampled: Vec<Vec<f32>>,
     source_rate: u32,
     gain: f32,
     in_ch: [Vec<f32>; 2],
@@ -163,6 +168,7 @@ impl Pipeline {
             encoder,
             writer,
             resampler: None,
+            resampled: Vec::new(),
             source_rate: 0,
             gain,
             in_ch: [Vec::new(), Vec::new()],
@@ -181,35 +187,46 @@ impl Pipeline {
         rate: u32,
         emit: &mut impl FnMut(Bytes) -> bool,
     ) -> Result<bool, String> {
-        if self.source_rate == 0 {
+        if rate != self.source_rate {
+            // First data, or the station switched its sample rate (e.g. for an ad break): set up a matching resampler.
+            // The few samples still waiting for the old one (under 25 ms) are dropped.
+            if self.source_rate != 0 {
+                debug!(from = self.source_rate, to = rate, "Source sample rate changed");
+            }
             self.source_rate = rate;
+            self.in_ch[0].clear();
+            self.in_ch[1].clear();
+            self.resampler = None;
             if rate != TARGET_RATE {
                 // FFT based: very accurate for fixed ratios like 44.1 -> 48 kHz and much cheaper than sinc interpolation
-                self.resampler = Some(
-                    FftFixedInOut::<f32>::new(rate as usize, TARGET_RATE as usize, RESAMPLE_CHUNK, 2)
-                        .map_err(|e| format!("Resampler: {e}"))?,
-                );
+                let resampler = FftFixedInOut::<f32>::new(rate as usize, TARGET_RATE as usize, RESAMPLE_CHUNK, 2)
+                    .map_err(|e| format!("Resampler: {e}"))?;
+                self.resampled = resampler.output_buffer_allocate(true);
+                self.resampler = Some(resampler);
             }
-        } else if rate != self.source_rate {
-            return Err("Sample rate changed".into());
         }
 
         for frame in samples.chunks_exact(channels) {
-            self.in_ch[0].push(frame[0]);
-            self.in_ch[1].push(if channels > 1 { frame[1] } else { frame[0] });
+            let (left, right) = downmix(frame);
+            self.in_ch[0].push(left);
+            self.in_ch[1].push(right);
         }
 
         match self.resampler.as_mut() {
             Some(resampler) => {
-                while self.in_ch[0].len() >= resampler.input_frames_next() {
+                let mut consumed = 0;
+                while self.in_ch[0].len() - consumed >= resampler.input_frames_next() {
                     let n = resampler.input_frames_next();
-                    let input = [&self.in_ch[0][..n], &self.in_ch[1][..n]];
-                    let out = resampler.process(&input, None).map_err(|e| format!("Resampler: {e}"))?;
-                    self.out_ch[0].extend_from_slice(&out[0]);
-                    self.out_ch[1].extend_from_slice(&out[1]);
-                    self.in_ch[0].drain(..n);
-                    self.in_ch[1].drain(..n);
+                    let input = [&self.in_ch[0][consumed..consumed + n], &self.in_ch[1][consumed..consumed + n]];
+                    let (_, written) = resampler
+                        .process_into_buffer(&input, &mut self.resampled, None)
+                        .map_err(|e| format!("Resampler: {e}"))?;
+                    self.out_ch[0].extend_from_slice(&self.resampled[0][..written]);
+                    self.out_ch[1].extend_from_slice(&self.resampled[1][..written]);
+                    consumed += n;
                 }
+                self.in_ch[0].drain(..consumed);
+                self.in_ch[1].drain(..consumed);
             }
             None => {
                 self.out_ch[0].append(&mut self.in_ch[0]);
@@ -217,24 +234,58 @@ impl Pipeline {
             }
         }
 
-        while self.out_ch[0].len() >= FRAME_SAMPLES {
+        let mut offset = 0;
+        while self.out_ch[0].len() - offset >= FRAME_SAMPLES {
             for i in 0..FRAME_SAMPLES {
-                self.pcm[i * 2] = (self.out_ch[0][i] * self.gain).clamp(-1.0, 1.0);
-                self.pcm[i * 2 + 1] = (self.out_ch[1][i] * self.gain).clamp(-1.0, 1.0);
+                self.pcm[i * 2] = limit(self.out_ch[0][offset + i] * self.gain);
+                self.pcm[i * 2 + 1] = limit(self.out_ch[1][offset + i] * self.gain);
             }
-            self.out_ch[0].drain(..FRAME_SAMPLES);
-            self.out_ch[1].drain(..FRAME_SAMPLES);
+            offset += FRAME_SAMPLES;
 
             let len = self
                 .encoder
                 .encode_float(&self.pcm, &mut self.packet_buf)
-                .map_err(|e| format!("Opus-Encoder: {e}"))?;
+                .map_err(|e| format!("Opus encoder: {e}"))?;
             self.granule += FRAME_SAMPLES as u64;
             if !emit(self.writer.page(0, self.granule, &self.packet_buf[..len])) {
                 return Ok(false);
             }
         }
+        self.out_ch[0].drain(..offset);
+        self.out_ch[1].drain(..offset);
         Ok(true)
+    }
+}
+
+/// Reduces a frame to stereo. Surround sources (Symphonia order FL, FR, FC, LFE, RL, RR, ...) keep their center and
+/// rear channels instead of losing them.
+fn downmix(frame: &[f32]) -> (f32, f32) {
+    match frame.len() {
+        1 => (frame[0], frame[0]),
+        2 => (frame[0], frame[1]),
+        n => {
+            const SIDE: f32 = std::f32::consts::FRAC_1_SQRT_2;
+            let center = frame[2] * SIDE;
+            let (rear_l, rear_r) = if n >= 6 { (frame[4] * SIDE, frame[5] * SIDE) } else { (0.0, 0.0) };
+            let norm = if n >= 6 { 1.0 / (1.0 + 2.0 * SIDE) } else { 1.0 / (1.0 + SIDE) };
+            ((frame[0] + center + rear_l) * norm, (frame[1] + center + rear_r) * norm)
+        }
+    }
+}
+
+/// Keeps samples within full scale. Up to the knee the signal passes unchanged; above it, it is bent softly towards
+/// 1.0 instead of being cut off, which would distort audibly when the volume is raised above 100 %.
+fn limit(sample: f32) -> f32 {
+    const KNEE: f32 = 0.9;
+    if !sample.is_finite() {
+        return 0.0;
+    }
+    let magnitude = sample.abs();
+    if magnitude <= KNEE {
+        sample
+    } else {
+        let bent = KNEE + (1.0 - KNEE) * ((magnitude - KNEE) / (1.0 - KNEE)).tanh();
+        bent.copysign(sample)
     }
 }
 
@@ -247,20 +298,29 @@ pub fn run(rx: flume::Receiver<Bytes>, settings: Settings, mut emit: impl FnMut(
         .format(&Hint::new(), source, &FormatOptions::default(), &MetadataOptions::default())
         .map_err(|e| format!("Format not recognized: {e}"))?;
     let mut format = probed.format;
-    let track = format.default_track().ok_or("kein Audio-Track")?.clone();
+    let track = format.default_track().ok_or("no audio track")?.clone();
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| format!("Codec not supported: {e}"))?;
 
     let Some(mut pipeline) = Pipeline::new(&settings, 1.0, &mut emit)? else { return Ok(()) };
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    let mut errors = 0u32;
 
     loop {
         let packet = match format.next_packet() {
             Ok(p) => p,
             Err(SymphoniaError::IoError(e)) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(SymphoniaError::ResetRequired) => return Err("Format changed".into()),
-            Err(e) => return Err(format!("Lesefehler: {e}")),
+            // The demuxer resyncs on the next frame header; a broken frame must not end the whole stream
+            Err(SymphoniaError::DecodeError(e)) => {
+                errors += 1;
+                if errors > MAX_CONSECUTIVE_ERRORS {
+                    return Err(format!("Too many broken frames in a row: {e}"));
+                }
+                continue;
+            }
+            Err(e) => return Err(format!("Read error: {e}")),
         };
         if packet.track_id() != track.id {
             continue;
@@ -269,9 +329,16 @@ pub fn run(rx: flume::Receiver<Bytes>, settings: Settings, mut emit: impl FnMut(
         let decoded = match decoder.decode(&packet) {
             Ok(d) => d,
             // Skip individual broken frames (happens on live streams after connection problems)
-            Err(SymphoniaError::DecodeError(_)) => continue,
-            Err(e) => return Err(format!("Dekodierfehler: {e}")),
+            Err(SymphoniaError::DecodeError(e)) => {
+                errors += 1;
+                if errors > MAX_CONSECUTIVE_ERRORS {
+                    return Err(format!("Too many broken frames in a row: {e}"));
+                }
+                continue;
+            }
+            Err(e) => return Err(format!("Decode error: {e}")),
         };
+        errors = 0;
 
         let spec = *decoded.spec();
         let channels = spec.channels.count();
@@ -302,7 +369,7 @@ pub fn run_opus_gain(
         .format(&Hint::new(), source, &FormatOptions::default(), &MetadataOptions::default())
         .map_err(|e| format!("Format not recognized: {e}"))?;
     let mut format = probed.format;
-    let track_id = format.default_track().ok_or("kein Audio-Track")?.id;
+    let track_id = format.default_track().ok_or("no audio track")?.id;
 
     let mut decoder = opus2::Decoder::new(TARGET_RATE, Channels::Stereo).map_err(|e| e.to_string())?;
     let Some(mut pipeline) = Pipeline::new(&settings, gain, &mut emit)? else { return Ok(()) };
@@ -314,14 +381,18 @@ pub fn run_opus_gain(
             Ok(p) => p,
             Err(SymphoniaError::IoError(e)) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(SymphoniaError::ResetRequired) => return Err("Format changed".into()),
-            Err(e) => return Err(format!("Lesefehler: {e}")),
+            Err(e) => return Err(format!("Read error: {e}")),
         };
         if packet.track_id() != track_id {
             continue;
         }
         let frames = match decoder.decode_float(packet.buf(), &mut pcm, false) {
             Ok(n) => n,
-            Err(_) => continue, // skip broken packet
+            // Broken packet: let the decoder conceal the loss (20 ms) instead of leaving a gap in the timeline
+            Err(_) => match decoder.decode_float(&[], &mut pcm[..FRAME_SAMPLES * 2], false) {
+                Ok(n) => n,
+                Err(_) => continue,
+            },
         };
         if !pipeline.push(&pcm[..frames * 2], 2, TARGET_RATE, &mut emit)? {
             return Ok(());
@@ -360,6 +431,27 @@ mod tests {
         assert_ne!(gain_step(25), gain_step(40));
         assert_eq!(gain_step(0), 0, "volume 0 is handled in the player");
         assert!(gain_step(200) > 0, "gain above 100 % gives positive levels");
+    }
+
+    #[test]
+    fn limiter_is_transparent_below_the_knee_and_never_exceeds_full_scale() {
+        assert_eq!(limit(0.5), 0.5);
+        assert_eq!(limit(-0.9), -0.9);
+        for x in [0.95f32, 1.0, 2.0, 10.0] {
+            let y = limit(x);
+            assert!(y > 0.9 && y <= 1.0, "{x} -> {y}");
+            assert_eq!(limit(-x), -y);
+        }
+        assert!(limit(1.5) > limit(1.2), "monotonic");
+        assert_eq!(limit(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn downmix_keeps_center_and_mono() {
+        assert_eq!(downmix(&[0.3]), (0.3, 0.3));
+        assert_eq!(downmix(&[0.1, 0.2]), (0.1, 0.2));
+        let (l, r) = downmix(&[0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        assert!(l > 0.2 && (l - r).abs() < 1e-6, "center goes to both sides");
     }
 
     #[test]
@@ -406,6 +498,6 @@ mod tests {
         .unwrap();
         let cpu = started.elapsed().as_secs_f64();
         let audio = (pages.saturating_sub(2)) as f64 * 0.02;
-        println!("{audio:.1} s Audio in {cpu:.3} s => {:.2}% eines Kerns bei Echtzeit-Betrieb", cpu / audio * 100.0);
+        println!("{audio:.1} s of audio in {cpu:.3} s => {:.2}% of one core in real time", cpu / audio * 100.0);
     }
 }

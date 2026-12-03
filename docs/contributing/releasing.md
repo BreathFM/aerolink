@@ -7,8 +7,10 @@ Releases are created from GitHub Actions, similar to `nx release`; no local tool
    exactly (for example `1.0.0`). Tick *prerelease* for a pre-release.
 3. The workflow then:
    - calculates the next version from the latest `v*` tag,
-   - creates the annotated tag `vX.Y.Z` on `main` (no commit: `main` is protected, the version is injected into the image build),
-   - runs the tests, builds the image and pushes `X.Y.Z`, `X.Y` and `latest` to GHCR with a build provenance attestation,
+   - runs the tests, builds the image and pushes `X.Y.Z`, `X.Y`, `X` and `latest` to GHCR with a build provenance attestation
+     (a pre-release, for example `custom` with `1.1.0-rc.1`, gets only its exact tag),
+   - only then creates the annotated tag `vX.Y.Z` (no commit: `main` is protected, the version is injected into the image
+     build), so a failed build leaves no tag behind,
    - creates the GitHub release.
 
 ## Release notes
@@ -19,7 +21,7 @@ way `nx release` writes a changelog. They contain:
 - the changes grouped into **Features**, **Fixes**, **Performance**, **Refactors**, **Documentation** and **Chores**, each with
   its scope, pull request and author,
 - **New contributors**: everyone whose first pull request ships in this release,
-- **Thank you**: all contributors of the release,
+- **Thank you**: all contributors of the release (bots are left out),
 - the `docker pull` command for the exact version.
 
 There is no `CHANGELOG.md` file; the [releases page](https://github.com/BreathFM/aerolink/releases) is the changelog.

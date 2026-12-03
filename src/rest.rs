@@ -3,12 +3,16 @@
 
 use std::{
     collections::HashMap,
-    sync::{atomic::Ordering, Arc},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
     extract::{
+        rejection::JsonRejection,
         ws::{Message, WebSocket, WebSocketUpgrade},
         Path, Query, Request, State,
     },
@@ -179,13 +183,13 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
 
 async fn drain(State(state): State<Arc<AppState>>) -> Json<Value> {
     state.draining.store(true, Ordering::Relaxed);
-    info!("Drain-Modus aktiviert");
+    info!("Drain mode enabled");
     Json(json!({ "draining": true }))
 }
 
 async fn undrain(State(state): State<Arc<AppState>>) -> Json<Value> {
     state.draining.store(false, Ordering::Relaxed);
-    info!("Drain-Modus deaktiviert");
+    info!("Drain mode disabled");
     Json(json!({ "draining": false }))
 }
 
@@ -234,9 +238,9 @@ async fn probe(state: &AppState, url: &str) -> Result<TrackInfo, String> {
         .timeout(Duration::from_secs(10))
         .send()
         .await
-        .map_err(|e| format!("Verbindung fehlgeschlagen: {e}"))?;
+        .map_err(|e| format!("Connection failed: {e}"))?;
     if !response.status().is_success() {
-        return Err(format!("Stream antwortet mit HTTP {}", response.status()));
+        return Err(format!("Stream responded with HTTP {}", response.status()));
     }
     let header = |name: &str| {
         response
@@ -267,9 +271,13 @@ fn find_session(state: &AppState, id: &str) -> Option<Arc<Session>> {
 async fn update_session(
     State(state): State<Arc<AppState>>,
     Path(session_id): Path<String>,
-    Json(body): Json<SessionUpdate>,
+    body: Result<Json<SessionUpdate>, JsonRejection>,
 ) -> Response {
     let path = format!("/v4/sessions/{session_id}");
+    let Json(body) = match body {
+        Ok(body) => body,
+        Err(e) => return error_response(StatusCode::BAD_REQUEST, &e.body_text(), &path),
+    };
     let Some(session) = find_session(&state, &session_id) else {
         return error_response(StatusCode::NOT_FOUND, "Session not found", &path);
     };
@@ -291,10 +299,7 @@ async fn list_players(State(state): State<Arc<AppState>>, Path(session_id): Path
         return error_response(StatusCode::NOT_FOUND, "Session not found", "/v4/sessions");
     };
     let players: Vec<Arc<Player>> = session.players.iter().map(|p| p.value().clone()).collect();
-    let mut out = Vec::with_capacity(players.len());
-    for player in players {
-        out.push(player.snapshot().await);
-    }
+    let out = futures_util::future::join_all(players.iter().map(|p| p.snapshot())).await;
     Json(out).into_response()
 }
 
@@ -314,9 +319,13 @@ async fn update_player(
     State(state): State<Arc<AppState>>,
     Path((session_id, guild)): Path<(String, u64)>,
     Query(q): Query<HashMap<String, String>>,
-    Json(body): Json<PlayerUpdate>,
+    body: Result<Json<PlayerUpdate>, JsonRejection>,
 ) -> Response {
     let path = format!("/v4/sessions/{session_id}/players/{guild}");
+    let Json(body) = match body {
+        Ok(body) => body,
+        Err(e) => return error_response(StatusCode::BAD_REQUEST, &e.body_text(), &path),
+    };
     let Some(session) = find_session(&state, &session_id) else {
         return error_response(StatusCode::NOT_FOUND, "Session not found", &path);
     };
@@ -326,7 +335,7 @@ async fn update_player(
         Some(player) => player,
         None => {
             if state.draining.load(Ordering::Relaxed) {
-                return error_response(StatusCode::SERVICE_UNAVAILABLE, "Node nimmt keine neuen Player an", &path);
+                return error_response(StatusCode::SERVICE_UNAVAILABLE, "Node does not accept new players", &path);
             }
             let player = Player::new(
                 guild,
@@ -370,7 +379,7 @@ async fn websocket(State(state): State<Arc<AppState>>, headers: HeaderMap, ws: W
     let client = headers.get("client-name").and_then(|v| v.to_str().ok()).unwrap_or("unknown").to_string();
 
     if state.draining.load(Ordering::Relaxed) && resume_id.as_deref().and_then(|id| find_session(&state, id)).is_none() {
-        return error_response(StatusCode::SERVICE_UNAVAILABLE, "Node nimmt keine neuen Sitzungen an", "/v4/websocket");
+        return error_response(StatusCode::SERVICE_UNAVAILABLE, "Node does not accept new sessions", "/v4/websocket");
     }
 
     ws.on_upgrade(move |socket| run_socket(state, socket, user_id, resume_id, client))
@@ -381,17 +390,19 @@ fn new_session_id() -> String {
 }
 
 async fn run_socket(state: Arc<AppState>, mut socket: WebSocket, user_id: u64, resume_id: Option<String>, client: String) {
+    // A session that still looks attached is taken over as well: a client only resumes after it lost its socket, so
+    // the old one is half-open. Refusing would create a second session with a second driver on the same voice session.
     let resumed_session = resume_id
         .as_deref()
         .and_then(|id| find_session(&state, id))
-        .filter(|s| s.user_id == user_id && !s.is_attached());
+        .filter(|s| s.user_id == user_id);
     let resumed = resumed_session.is_some();
     let session = resumed_session.unwrap_or_else(|| {
         let session = Session::new(new_session_id(), user_id);
         state.sessions.insert(session.id.clone(), session.clone());
         session
     });
-    info!(session = %session.id, resumed, %client, "Client verbunden");
+    info!(session = %session.id, resumed, %client, "Client connected");
 
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     let _ = tx.send(json!({ "op": "ready", "resumed": resumed, "sessionId": session.id }).to_string());
@@ -401,8 +412,11 @@ async fn run_socket(state: Arc<AppState>, mut socket: WebSocket, user_id: u64, r
 
     let mut player_tick = tokio::time::interval(state.cfg.player_update_interval);
     let mut stats_tick = tokio::time::interval(state.cfg.stats_interval);
+    player_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     player_tick.tick().await;
     stats_tick.tick().await;
+    let ticking = Arc::new(AtomicBool::new(false));
+    let mut undelivered = Vec::new();
 
     loop {
         tokio::select! {
@@ -412,35 +426,55 @@ async fn run_socket(state: Arc<AppState>, mut socket: WebSocket, user_id: u64, r
             },
             outgoing = rx.recv() => match outgoing {
                 Some(text) => {
-                    if socket.send(Message::Text(text.into())).await.is_err() {
+                    if let Err(e) = socket.send(Message::Text(text.clone().into())).await {
+                        warn!(session = %session.id, "Sending failed: {e}");
+                        undelivered.push(text);
                         break;
                     }
                 }
+                // The sender was replaced by a resuming socket
                 None => break,
             },
             _ = player_tick.tick() => {
-                let players: Vec<Arc<Player>> = session.players.iter().map(|p| p.value().clone()).collect();
-                let session = session.clone();
-                tokio::spawn(async move {
-                    for player in players {
-                        session.emit(player.tick().await.to_string());
-                    }
-                });
+                // Skip a round while the previous one is still running, instead of piling up tasks
+                if !ticking.swap(true, Ordering::SeqCst) {
+                    let players: Vec<Arc<Player>> = session.players.iter().map(|p| p.value().clone()).collect();
+                    let session = session.clone();
+                    let ticking = ticking.clone();
+                    tokio::spawn(async move {
+                        let updates = futures_util::future::join_all(players.iter().map(|p| p.tick())).await;
+                        for update in updates {
+                            session.emit(update.to_string());
+                        }
+                        ticking.store(false, Ordering::SeqCst);
+                    });
+                }
             }
             _ = stats_tick.tick() => session.emit(stats_json(&state).to_string()),
         }
     }
 
-    session.detach();
+    // Events already queued for this socket are not lost; they are replayed on resume
+    rx.close();
+    while let Ok(text) = rx.try_recv() {
+        undelivered.push(text);
+    }
+    if !session.detach(generation, undelivered) {
+        info!(session = %session.id, "Socket replaced by a resumed connection");
+        return;
+    }
     let resuming = session.resuming.load(Ordering::Relaxed);
     let timeout = Duration::from_secs(session.resume_timeout_secs.load(Ordering::Relaxed));
     if resuming && !timeout.is_zero() {
-        info!(session = %session.id, "Verbindung verloren, warte {}s auf Resume", timeout.as_secs());
+        info!(session = %session.id, "Connection lost, waiting {}s for resume", timeout.as_secs());
         tokio::spawn(async move {
             tokio::time::sleep(timeout).await;
-            if session.generation.load(Ordering::SeqCst) == generation && !session.is_attached() {
+            // Checked and removed in one step, so a resume cannot slip in between
+            let expired = state
+                .sessions
+                .remove_if(&session.id, |_, s| s.generation.load(Ordering::SeqCst) == generation && !s.is_attached());
+            if expired.is_some() {
                 warn!(session = %session.id, "Resume timeout expired, cleaning up session");
-                state.sessions.remove(&session.id);
                 session.destroy().await;
             }
         });

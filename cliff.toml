@@ -1,8 +1,13 @@
 # git-cliff configuration: GitHub release notes from conventional commits, in the style of `nx release`.
-# Run with `--github-repo BreathFM/aerolink` and a GITHUB_TOKEN so pull requests and contributors are resolved.
+# The repository comes from the GITHUB_REPO environment variable (set by the release workflow) and a GITHUB_TOKEN
+# lets git-cliff resolve pull requests and contributors.
 [changelog]
 header = ""
 body = """
+{%- macro pr_link(number) -%}
+https://github.com/{{ remote.github.owner }}/{{ remote.github.repo }}/pull/{{ number }}
+{%- endmacro -%}
+{% set humans = github.contributors | filter(attribute="username") | sort(attribute="username") -%}
 {% if version %}\
 ## {{ version | trim_start_matches(pat="v") }} ({{ timestamp | date(format="%Y-%m-%d") }})
 {% else %}\
@@ -12,37 +17,60 @@ body = """
 ### {{ group | striptags | trim }}
 {% for commit in commits %}
 - {% if commit.scope %}**{{ commit.scope }}:** {% endif %}{{ commit.message | upper_first }}\
-{% if commit.github.pr_number %} ([#{{ commit.github.pr_number }}](https://github.com/BreathFM/aerolink/pull/{{ commit.github.pr_number }})){% endif %}\
-{% if commit.github.username %} by @{{ commit.github.username }}{% endif %}\
+{% if commit.remote.pr_number %} ([#{{ commit.remote.pr_number }}]({{ self::pr_link(number=commit.remote.pr_number) }})){% endif %}\
+{% if commit.remote.username %} by @{{ commit.remote.username }}{% endif %}\
 {% endfor %}
 {% endfor %}\
-{% if github.contributors | filter(attribute="is_first_time", value=true) | length != 0 %}
+{% set first_timers = [] -%}
+{% for contributor in humans -%}
+  {% if contributor.is_first_time and contributor.username is not ending_with("[bot]") -%}
+    {% set_global first_timers = first_timers | concat(with=contributor) -%}
+  {% endif -%}
+{% endfor -%}
+{% if first_timers | length != 0 %}
 ### 🌱 New contributors
-{% for contributor in github.contributors | filter(attribute="is_first_time", value=true) %}
+{% for contributor in first_timers %}
 - @{{ contributor.username }} made their first contribution\
-{% if contributor.pr_number %} in [#{{ contributor.pr_number }}](https://github.com/BreathFM/aerolink/pull/{{ contributor.pr_number }}){% endif %}
+{% if contributor.pr_number %} in [#{{ contributor.pr_number }}]({{ self::pr_link(number=contributor.pr_number) }}){% endif %}
 {% endfor %}
 {% endif %}\
-{% if github.contributors | length != 0 %}
+{% set thanks = [] -%}
+{% for contributor in humans -%}
+  {% if contributor.username is not ending_with("[bot]") -%}
+    {% set_global thanks = thanks | concat(with=contributor.username) -%}
+  {% endif -%}
+{% endfor -%}
+{% if thanks | length != 0 %}
 ### ❤️ Thank you
-{% for contributor in github.contributors %}
-- @{{ contributor.username }}
+{% for username in thanks | unique %}
+- @{{ username }}
 {% endfor %}
 {% endif %}
 """
 trim = true
+
+[remote.github]
+owner = "BreathFM"
+repo = "aerolink"
 
 [git]
 conventional_commits = true
 filter_unconventional = true
 tag_pattern = "v[0-9].*"
 sort_commits = "newest"
+# Squash merges already end with "(#123)"; the link is added by the template instead
+commit_preprocessors = [
+  { pattern = '(?m)[ \t]*\(#[0-9]+\)$', replace = "" },
+]
 commit_parsers = [
   { message = "^chore\\(release\\)", skip = true },
+  { message = "^(chore|build|ci|docs)\\(deps", group = "<!-- 6 -->📦 Dependencies" },
   { message = "^feat", group = "<!-- 0 -->🚀 Features" },
   { message = "^fix", group = "<!-- 1 -->🩹 Fixes" },
   { message = "^perf", group = "<!-- 2 -->⚡ Performance" },
   { message = "^refactor", group = "<!-- 3 -->💅 Refactors" },
   { message = "^docs", group = "<!-- 4 -->📖 Documentation" },
   { message = "^(chore|ci|build|test|style)", group = "<!-- 5 -->🏡 Chore" },
+  # Anything else that is still a conventional commit (e.g. "revert:") is not dropped silently
+  { message = ".*", group = "<!-- 7 -->🔀 Other" },
 ]
