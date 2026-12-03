@@ -50,7 +50,7 @@ Node-Wechsel und `LAVALINK_PREFERRED_NODES` arbeitet unverändert weiter.
 
 ```
 export NODE_PASSWORD=<zufälliges Passwort>   # Pflicht, kein Default
-docker run -e NODE_PASSWORD=... -p 2333:2333 ghcr.io/optischa/aerolink:latest
+docker run -e NODE_PASSWORD=... -p 2333:2333 ghcr.io/breathfm/aerolink:latest
 ```
 
 Oder ohne Docker: `cargo run --release` (benötigt `cmake` und einen C-Compiler für die Opus-Bibliothek).
