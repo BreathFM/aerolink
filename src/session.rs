@@ -14,14 +14,14 @@ use crate::player::Player;
 
 const MAX_PENDING_EVENTS: usize = 512;
 
-/// Eine Client-Sitzung. Überlebt einen WebSocket-Abbruch, wenn der Client Resuming aktiviert hat.
+/// A client session. Survives a WebSocket drop if the client enabled resuming.
 pub struct Session {
     pub id: String,
     pub user_id: u64,
     pub players: DashMap<u64, Arc<Player>>,
     pub resuming: AtomicBool,
     pub resume_timeout_secs: AtomicU64,
-    /// Erhöht sich bei jedem (Re-)Connect; veraltete Resume-Timer erkennen daran, dass sie überholt wurden.
+    /// Incremented on every (re)connect; stale resume timers use it to notice they have been superseded.
     pub generation: AtomicU64,
     ws: Mutex<Option<mpsc::UnboundedSender<String>>>,
     pending: Mutex<VecDeque<String>>,
@@ -45,7 +45,7 @@ impl Session {
         self.ws.lock().as_ref().is_some_and(|tx| !tx.is_closed())
     }
 
-    /// Verbindet einen WebSocket mit der Sitzung und liefert verpasste Events nach.
+    /// Attaches a WebSocket to the session and replays missed events.
     pub fn attach(&self, tx: mpsc::UnboundedSender<String>) -> u64 {
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let mut pending = self.pending.lock();

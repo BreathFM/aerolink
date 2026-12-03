@@ -1,5 +1,5 @@
-//! REST- und WebSocket-Schnittstelle nach Lavalink-v4-Protokoll plus ein paar Betriebs-Endpunkte
-//! (`/v4/health`, `/v4/admin/drain`), über die Clients und Load-Balancer die Verfügbarkeit erkennen.
+//! REST and WebSocket interface following the Lavalink v4 protocol, plus a few operational endpoints
+//! (`/v4/health`, `/v4/admin/drain`) that clients and load balancers use to detect availability.
 
 use std::{
     collections::HashMap,
@@ -119,10 +119,10 @@ async fn info_route() -> Json<Value> {
 pub fn stats_json(state: &AppState) -> Value {
     let (players, playing) = state.player_counts();
     let (cpu, rss, cores) = state.process_usage();
-    // Der Client gewichtet Nodes nach `cpu.cores` und `memory.reservable`; beides sind die Container-Limits.
+    // The client weights nodes by `cpu.cores` and `memory.reservable`; both are the container limits.
     let limit = state.memory_limit().max(rss);
     let draining = state.draining.load(Ordering::Relaxed);
-    // Im Drain-Modus melden wir volle Last, damit Load-Balancer im Client neue Player auf andere Nodes legen.
+    // In drain mode we report full load so the client's load balancer puts new players on other nodes.
     let load = if draining { 1.0 } else { cpu as f64 };
     json!({
         "op": "stats",
@@ -135,7 +135,7 @@ pub fn stats_json(state: &AppState) -> Value {
     })
 }
 
-/// Messwerte zur Wiedergabequalität: Aussetzer (Player musste auf Daten warten) und übersprungenes Audio.
+/// Playback quality metrics: dropouts (a player had to wait for data) and skipped audio.
 async fn diagnostics(State(state): State<Arc<AppState>>) -> Json<Value> {
     let d = &state.hub.diagnostics;
     let (players, playing) = state.player_counts();
@@ -160,8 +160,8 @@ async fn stats_route(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(stats)
 }
 
-/// Ohne Authentifizierung, damit Docker-Healthchecks und Load-Balancer sie nutzen können.
-/// Gibt bewusst nur den Zustand preis: 200 = nimmt Player an, 503 = Drain-Modus.
+/// No authentication, so Docker health checks and load balancers can use it.
+/// Deliberately reveals only the state: 200 = accepts players, 503 = drain mode.
 async fn health(State(state): State<Arc<AppState>>) -> Response {
     let draining = state.draining.load(Ordering::Relaxed);
     let (players, _) = state.player_counts();
@@ -190,7 +190,7 @@ async fn undrain(State(state): State<Arc<AppState>>) -> Json<Value> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Tracks laden
+// Loading tracks
 
 fn probe_cache() -> &'static DashMap<String, (Instant, TrackInfo)> {
     static CACHE: std::sync::OnceLock<DashMap<String, (Instant, TrackInfo)>> = std::sync::OnceLock::new();
@@ -253,12 +253,12 @@ async fn decode_track_route(Query(q): Query<HashMap<String, String>>) -> Respons
     let encoded = q.get("encodedTrack").map(String::as_str).unwrap_or_default();
     match decode_track(encoded) {
         Some(info) => Json(track_json(&info)).into_response(),
-        None => error_response(StatusCode::BAD_REQUEST, "encodedTrack ist ungültig", "/v4/decodetrack"),
+        None => error_response(StatusCode::BAD_REQUEST, "encodedTrack is invalid", "/v4/decodetrack"),
     }
 }
 
 // ---------------------------------------------------------------------------------------------
-// Sessions und Player
+// Sessions and players
 
 fn find_session(state: &AppState, id: &str) -> Option<Arc<Session>> {
     state.sessions.get(id).map(|s| s.value().clone())
@@ -271,7 +271,7 @@ async fn update_session(
 ) -> Response {
     let path = format!("/v4/sessions/{session_id}");
     let Some(session) = find_session(&state, &session_id) else {
-        return error_response(StatusCode::NOT_FOUND, "Session nicht gefunden", &path);
+        return error_response(StatusCode::NOT_FOUND, "Session not found", &path);
     };
     if let Some(resuming) = body.resuming {
         session.resuming.store(resuming, Ordering::Relaxed);
@@ -288,7 +288,7 @@ async fn update_session(
 
 async fn list_players(State(state): State<Arc<AppState>>, Path(session_id): Path<String>) -> Response {
     let Some(session) = find_session(&state, &session_id) else {
-        return error_response(StatusCode::NOT_FOUND, "Session nicht gefunden", "/v4/sessions");
+        return error_response(StatusCode::NOT_FOUND, "Session not found", "/v4/sessions");
     };
     let players: Vec<Arc<Player>> = session.players.iter().map(|p| p.value().clone()).collect();
     let mut out = Vec::with_capacity(players.len());
@@ -301,12 +301,12 @@ async fn list_players(State(state): State<Arc<AppState>>, Path(session_id): Path
 async fn get_player(State(state): State<Arc<AppState>>, Path((session_id, guild)): Path<(String, u64)>) -> Response {
     let path = format!("/v4/sessions/{session_id}/players/{guild}");
     let Some(session) = find_session(&state, &session_id) else {
-        return error_response(StatusCode::NOT_FOUND, "Session nicht gefunden", &path);
+        return error_response(StatusCode::NOT_FOUND, "Session not found", &path);
     };
     let player = session.players.get(&guild).map(|p| p.value().clone());
     match player {
         Some(player) => Json(player.snapshot().await).into_response(),
-        None => error_response(StatusCode::NOT_FOUND, "Player nicht gefunden", &path),
+        None => error_response(StatusCode::NOT_FOUND, "Player not found", &path),
     }
 }
 
@@ -318,7 +318,7 @@ async fn update_player(
 ) -> Response {
     let path = format!("/v4/sessions/{session_id}/players/{guild}");
     let Some(session) = find_session(&state, &session_id) else {
-        return error_response(StatusCode::NOT_FOUND, "Session nicht gefunden", &path);
+        return error_response(StatusCode::NOT_FOUND, "Session not found", &path);
     };
 
     let existing = session.players.get(&guild).map(|p| p.value().clone());
@@ -350,7 +350,7 @@ async fn update_player(
 async fn destroy_player(State(state): State<Arc<AppState>>, Path((session_id, guild)): Path<(String, u64)>) -> Response {
     let path = format!("/v4/sessions/{session_id}/players/{guild}");
     let Some(session) = find_session(&state, &session_id) else {
-        return error_response(StatusCode::NOT_FOUND, "Session nicht gefunden", &path);
+        return error_response(StatusCode::NOT_FOUND, "Session not found", &path);
     };
     if let Some((_, player)) = session.players.remove(&guild) {
         player.destroy().await;
@@ -364,7 +364,7 @@ async fn destroy_player(State(state): State<Arc<AppState>>, Path((session_id, gu
 async fn websocket(State(state): State<Arc<AppState>>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
     let user_id = headers.get("user-id").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
     let Some(user_id) = user_id else {
-        return error_response(StatusCode::BAD_REQUEST, "Header User-Id fehlt oder ist ungültig", "/v4/websocket");
+        return error_response(StatusCode::BAD_REQUEST, "User-Id header is missing or invalid", "/v4/websocket");
     };
     let resume_id = headers.get("session-id").and_then(|v| v.to_str().ok()).map(str::to_string);
     let client = headers.get("client-name").and_then(|v| v.to_str().ok()).unwrap_or("unknown").to_string();
@@ -395,7 +395,7 @@ async fn run_socket(state: Arc<AppState>, mut socket: WebSocket, user_id: u64, r
 
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     let _ = tx.send(json!({ "op": "ready", "resumed": resumed, "sessionId": session.id }).to_string());
-    // Der Client-Load-Balancer bewertet Nodes anhand der Stats; wie Lavalink senden wir sie sofort nach `ready`.
+    // The client's load balancer rates nodes by their stats; like Lavalink we send them right after `ready`.
     let _ = tx.send(stats_json(&state).to_string());
     let generation = session.attach(tx);
 

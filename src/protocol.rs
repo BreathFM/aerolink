@@ -1,10 +1,10 @@
-//! JSON-Typen des Lavalink-v4-Protokolls (nur der Teil, den Clients wie `lavalink-client` benötigen).
+//! JSON types of the Lavalink v4 protocol (only the part clients like `lavalink-client` need).
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 
-/// Streams haben bei Lavalink die maximale Länge.
+/// Lavalink uses the maximum length for streams.
 pub const STREAM_LENGTH: i64 = i64::MAX;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -76,7 +76,7 @@ where
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateTrack {
-    /// `Some(None)` bedeutet `"encoded": null` und stoppt die Wiedergabe.
+    /// `Some(None)` means `"encoded": null` and stops playback.
     #[serde(default, deserialize_with = "double_option")]
     pub encoded: Option<Option<String>>,
     pub identifier: Option<String>,
@@ -138,8 +138,8 @@ pub fn event(kind: &str, guild_id: u64, extra: Value) -> String {
     value.to_string()
 }
 
-/// Zerlegt eine Stream-URL mit optionalem Fragment `#br=<kbps>` (Bitrate des Voice-Channels, vom Bot angehängt).
-/// Das Fragment wird nie an den Stream-Server gesendet; der Node nutzt es, um die Variante mit dieser Bitrate zu enkodieren.
+/// Splits a stream URL with an optional fragment `#br=<kbps>` (voice channel bitrate, appended by the bot).
+/// The fragment is never sent to the stream server; the node uses it to encode the variant at that bitrate.
 pub fn split_stream_url(uri: &str) -> (String, u32) {
     match uri.split_once('#') {
         Some((base, fragment)) => {

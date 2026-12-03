@@ -1,4 +1,4 @@
-// Die Send-Prüfung für die verschachtelten Futures (Player -> Hub -> Variante -> Hub) braucht mehr als das Standardlimit.
+// The Send check for the nested futures (player -> hub -> variant -> hub) needs more than the default limit.
 #![recursion_limit = "512"]
 
 mod config;
@@ -30,10 +30,10 @@ pub struct AppState {
     pub cfg: Arc<Config>,
     pub hub: Arc<StreamHub>,
     pub sessions: DashMap<String, Arc<Session>>,
-    /// Songbirds Scheduler tickt dauerhaft im 20-ms-Takt; wir legen ihn erst an, wenn der erste Player entsteht.
+    /// Songbird's scheduler ticks every 20 ms for as long as it exists, so we only create it when the first player appears.
     scheduler: OnceLock<Scheduler>,
     pub started: Instant,
-    /// Im Drain-Modus nimmt der Node keine neuen Player an; laufende Player bleiben bestehen.
+    /// In drain mode the node accepts no new players; running players stay.
     pub draining: AtomicBool,
     pub system: Mutex<System>,
 }
@@ -108,7 +108,7 @@ impl AppState {
         (total, playing)
     }
 
-    /// Prozess-CPU als Anteil der verfügbaren Kerne (0.0–1.0), RSS in Bytes und Kernanzahl.
+    /// Process CPU as a share of the available cores (0.0-1.0), RSS in bytes and core count.
     pub fn process_usage(&self) -> (f32, u64, usize) {
         let pid = Pid::from_u32(std::process::id());
         let mut sys = self.system.lock();
@@ -119,7 +119,7 @@ impl AppState {
             .unwrap_or((0.0, 0, cores))
     }
 
-    /// Arbeitsspeicher-Limit des Containers in Bytes (Host-RAM, wenn kein Limit gesetzt ist).
+    /// Memory limit of the container in bytes (host RAM if no limit is set).
     pub fn memory_limit(&self) -> u64 {
         let host_total = {
             let mut sys = self.system.lock();
@@ -130,7 +130,7 @@ impl AppState {
     }
 }
 
-/// Anzahl der Kerne, die dieser Prozess nutzen darf (berücksichtigt CPU-Limits von Containern).
+/// Number of cores this process may use (respects container CPU limits).
 fn capacity_cores() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
 }

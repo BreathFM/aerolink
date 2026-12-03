@@ -1,6 +1,6 @@
 use std::{env, net::SocketAddr, str::FromStr, time::Duration};
 
-/// Konfiguration ausschließlich über Umgebungsvariablen. Das Passwort hat bewusst keinen Default.
+/// Configuration comes from environment variables only. There is deliberately no default password.
 #[derive(Clone)]
 pub struct Config {
     pub bind: SocketAddr,
@@ -12,17 +12,17 @@ pub struct Config {
     pub opus_complexity: i32,
     pub idle_ingest_timeout: Duration,
     pub allow_private_hosts: bool,
-    /// Hostnamen, die auch auf interne Adressen zeigen dürfen (z. B. der eigene Stream-Host).
+    /// Host names that may also resolve to internal addresses (e.g. your own stream host).
     pub allowed_hosts: Vec<String>,
-    /// MP3/AAC-Streams einmal pro Stream nach Opus umwandeln, damit alle Guilds Opus-Passthrough nutzen können.
+    /// Convert MP3/AAC streams to Opus once per stream so all guilds can use Opus passthrough.
     pub shared_transcode: bool,
-    /// Pro Lautstärkestufe einmal dekodieren/enkodieren und per Passthrough verteilen, statt in jedem Player.
+    /// Decode/encode once per volume level and pass through, instead of once per player.
     pub volume_variants: bool,
-    /// Audio, das direkt nach dem Verbindungsaufbau verworfen wird (Icecast schickt einen Burst bereits gespielter Daten).
+    /// Audio dropped right after connecting (Icecast sends a burst of already played data).
     pub stream_warmup: Duration,
-    /// Obergrenze für gepuffertes Audio pro Abonnent; darüber wird auf den Live-Stand übersprungen.
+    /// Upper limit of buffered audio per subscriber; beyond it playback skips to the live position.
     pub max_latency: Duration,
-    /// Fester Puffer für Streams, die der Node selbst erzeugt (Varianten, Umwandlung): fängt Unregelmäßigkeiten der Quelle ab.
+    /// Fixed buffer for streams the node generates itself (variants, conversion): absorbs source irregularities.
     pub stream_cushion: Duration,
 }
 

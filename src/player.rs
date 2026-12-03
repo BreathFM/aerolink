@@ -42,19 +42,19 @@ impl ApiError {
 
 const REASON_NONE: u8 = 255;
 
-/// Der aktuell laufende Track samt allem, was für Events und Überwachung nötig ist.
+/// The track that is currently playing, with everything needed for events and monitoring.
 struct Active {
     info: TrackInfo,
     handle: TrackHandle,
     monitor: Monitor,
-    /// Wird vor dem Beenden gesetzt, damit das End-Event den richtigen Grund meldet.
+    /// Set before stopping so the end event reports the right reason.
     reason: Arc<AtomicU8>,
     ended: Arc<AtomicBool>,
     stuck_reported: bool,
     started: Instant,
-    /// Abonnierte Ausprägung des Streams (Lautstärkestufe und Ziel-Bitrate; Standard = Basisstream).
+    /// Subscribed form of the stream (volume level and target bitrate; default = base stream).
     variant: Variant,
-    /// Vom Bot angeforderte Bitrate des Voice-Channels in kbit/s (0 = keine).
+    /// Voice channel bitrate requested by the bot in kbit/s (0 = none).
     target_kbps: u32,
 }
 
@@ -103,7 +103,7 @@ impl Player {
     }
 
     fn register_driver_events(self: &Arc<Self>) {
-        // Beim Anlegen hält sonst niemand den Lock.
+        // Nobody else holds the lock while it is being created.
         if let Ok(mut inner) = self.inner.try_lock() {
             for kind in [CoreEvent::DriverConnect, CoreEvent::DriverReconnect, CoreEvent::DriverDisconnect] {
                 inner.driver.add_global_event(Event::Core(kind), DriverEvents { player: Arc::downgrade(self) });
@@ -135,7 +135,7 @@ impl Player {
             inner.volume = volume;
             let target = inner.track.as_ref().map(|active| (active.variant, active.target_kbps));
             match target {
-                // Andere Lautstärkestufe: auf die passende Variante wechseln (still, ohne Events)
+                // Different volume level: switch to the matching variant (silently, without events)
                 Some((current, kbps)) if current != self.variant_for(volume, kbps) => {
                     self.switch_variant(&mut inner, self.variant_for(volume, kbps)).await
                 }
@@ -158,7 +158,7 @@ impl Player {
         if let Some(track) = update.track {
             let target = match (track.encoded, track.identifier) {
                 (Some(Some(encoded)), _) => {
-                    Some(decode_track(&encoded).ok_or_else(|| ApiError::bad_request("encoded ist ungültig"))?)
+                    Some(decode_track(&encoded).ok_or_else(|| ApiError::bad_request("encoded is invalid"))?)
                 }
                 (Some(None), _) => None,
                 (None, Some(identifier)) => Some(TrackInfo::stream(&identifier, None, None)),
@@ -186,10 +186,10 @@ impl Player {
             return Ok(());
         }
         if voice.endpoint.is_empty() || voice.token.is_empty() || voice.session_id.is_empty() {
-            return Err(ApiError::bad_request("voice benötigt token, endpoint und sessionId"));
+            return Err(ApiError::bad_request("voice requires token, endpoint and sessionId"));
         }
 
-        let nz = |id: u64| NonZeroU64::new(id).ok_or_else(|| ApiError::bad_request("ID darf nicht 0 sein"));
+        let nz = |id: u64| NonZeroU64::new(id).ok_or_else(|| ApiError::bad_request("ID must not be 0"));
         let channel = voice
             .channel_id
             .as_deref()
@@ -227,7 +227,7 @@ impl Player {
     fn stop_track(&self, inner: &mut Inner, reason: EndReason) {
         if let Some(active) = inner.track.take() {
             active.reason.store(reason as u8, Ordering::SeqCst);
-            // Das End-Event melden wir selbst: Songbirds Mixer läuft ohne Voice-Verbindung nicht und würde es nie senden.
+            // We report the end event ourselves: Songbird's mixer does not run without a voice connection and would never send it.
             if !active.ended.swap(true, Ordering::SeqCst) {
                 self.emit(event(
                     "TrackEndEvent",
@@ -240,16 +240,16 @@ impl Player {
         inner.driver.stop();
     }
 
-    /// Ausprägung des Streams, den dieser Player abonnieren soll. Alle Player mit (nahezu) gleicher Lautstärke und gleicher
-    /// Channel-Bitrate teilen sich dieselbe Variante, die einmal dekodiert, verstärkt und enkodiert wird.
+    /// Form of the stream this player should subscribe to. All players with (almost) the same volume and the same
+    /// channel bitrate share one variant, which is decoded, amplified and encoded once.
     fn variant_for(&self, volume: u32, target_kbps: u32) -> Variant {
         let step = if self.cfg.volume_variants { transcode::gain_step(volume) } else { 0 };
-        // Eine höhere Ziel-Bitrate als die des Basisstreams bringt nichts (nur eine sinnlose Neuenkodierung)
+        // A target bitrate higher than the base stream's is pointless (it would only re-encode for nothing)
         let useful = target_kbps > 0 && (target_kbps as i64 * 1000) < self.cfg.opus_bitrate as i64;
         Variant { step, kbps: if useful { target_kbps } else { 0 } }
     }
 
-    /// Lautstärke im Songbird-Track: Bei Varianten steckt die Verstärkung schon im Stream (1.0 erlaubt Passthrough).
+    /// Volume in the Songbird track: for variants the gain is already in the stream (1.0 allows passthrough).
     fn songbird_volume(&self, volume: u32) -> f32 {
         if self.cfg.volume_variants && volume != 0 {
             1.0
@@ -258,7 +258,7 @@ impl Player {
         }
     }
 
-    /// Startet die Wiedergabe eines abonnierten Streams im Songbird-Driver und hängt die Track-Events an.
+    /// Starts playback of a subscribed stream in the Songbird driver and attaches the track events.
     fn launch(self: &Arc<Self>, inner: &mut Inner, info: TrackInfo, sub: Subscription, variant: Variant, target_kbps: u32) -> Active {
         let Subscription { source, monitor } = sub;
         let input = Input::Live(LiveInput::Raw(AudioStream { input: Box::new(source) }), None);
@@ -288,7 +288,7 @@ impl Player {
             return;
         };
 
-        // Der Bot kann die Bitrate des Voice-Channels als Fragment `#br=<kbps>` an die URL hängen
+        // The bot can append the voice channel bitrate to the URL as a fragment `#br=<kbps>`
         let (url, target_kbps) = split_stream_url(&url);
         let variant = self.variant_for(inner.volume, target_kbps);
         let sub = match self.hub.subscribe(&url, variant, true).await {
@@ -305,7 +305,7 @@ impl Player {
         inner.track = Some(active);
     }
 
-    /// Wechselt bei geänderter Lautstärke auf die passende Variante, ohne dem Client ein Track-Ende zu melden.
+    /// Switches to the matching variant when the volume changes, without reporting a track end to the client.
     async fn switch_variant(self: &Arc<Self>, inner: &mut Inner, variant: Variant) {
         let Some((url, target_kbps)) = inner
             .track
@@ -347,7 +347,7 @@ impl Player {
         ));
     }
 
-    /// Wird periodisch aufgerufen: meldet hängende Streams und liefert den Stand für `playerUpdate`.
+    /// Called periodically: reports stuck streams and returns the state for `playerUpdate`.
     pub async fn tick(&self) -> Value {
         let (handle, started, current, stuck_threshold_hit) = {
             let mut inner = self.inner.lock().await;

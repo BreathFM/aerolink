@@ -19,6 +19,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "aerolink"
+version = "1.0.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "dashmap",
+ "flume",
+ "futures-util",
+ "opus2",
+ "parking_lot 0.12.5",
+ "rand 0.8.8",
+ "reqwest",
+ "rubato",
+ "serde",
+ "serde_json",
+ "songbird",
+ "subtle",
+ "symphonia",
+ "sysinfo",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "aes"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -191,33 +218,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
 dependencies = [
  "generic-array",
-]
-
-[[package]]
-name = "aerolink"
-version = "1.0.0"
-dependencies = [
- "async-trait",
- "axum",
- "base64 0.22.1",
- "bytes",
- "dashmap",
- "flume",
- "futures-util",
- "opus2",
- "parking_lot 0.12.5",
- "rand 0.8.8",
- "reqwest",
- "rubato",
- "serde",
- "serde_json",
- "songbird",
- "subtle",
- "symphonia",
- "sysinfo",
- "tokio",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

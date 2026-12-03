@@ -1,9 +1,9 @@
-//! Wandelt MP3/AAC-Streams einmal pro Stream in Ogg-Opus (48 kHz, Stereo) um.
+//! Converts MP3/AAC streams to Ogg Opus (48 kHz, stereo) once per stream.
 //!
-//! Ohne diesen Schritt müsste jeder Player (jede Guild) den Stream selbst dekodieren, auf 48 kHz umrechnen und neu
-//! enkodieren. Mit ihm passiert das einmal pro Stream, die Ergebnis-Pakete gehen wie bei einem Opus-Mount per
-//! Passthrough an alle Guilds. Der Klang entspricht dem bisherigen Weg (Dekodieren, Neu-Enkodieren), nur dass wir den
-//! Resampler in hoher Qualität betreiben können, weil er nur einmal läuft.
+//! Without this step every player (every guild) would have to decode the stream, resample it to 48 kHz and encode it
+//! again. With it this happens once per stream, and the resulting packets go to all guilds via passthrough, like an
+//! Opus mount. The sound matches the previous path (decode, re-encode), except that the resampler can run in high
+//! quality because it only runs once.
 
 use std::{
     io::{self, Read, Seek, SeekFrom},
@@ -24,13 +24,13 @@ use symphonia::core::{
 };
 
 const TARGET_RATE: u32 = 48_000;
-/// 20 ms bei 48 kHz.
+/// 20 ms at 48 kHz.
 const FRAME_SAMPLES: usize = 960;
 const RESAMPLE_CHUNK: usize = 1024;
 const MAX_PACKET: usize = 4000;
 const READ_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Blockierender Leser über die vom Ingest gelieferten Datenpakete.
+/// Blocking reader over the data chunks delivered by the ingest.
 struct ChannelReader {
     rx: flume::Receiver<Bytes>,
     current: Bytes,
@@ -70,7 +70,7 @@ impl MediaSource for ChannelReader {
     }
 }
 
-/// Ob der Content-Type auf ein Format hinweist, das wir hier umwandeln können.
+/// Whether the content type points to a format we can convert here.
 pub fn is_transcodable(content_type: &str) -> bool {
     let ct = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     matches!(
@@ -79,7 +79,7 @@ pub fn is_transcodable(content_type: &str) -> bool {
     )
 }
 
-/// Erzeugt Ogg-Seiten mit je einem Opus-Paket (geringste Latenz).
+/// Produces Ogg pages with one Opus packet each (lowest latency).
 struct OggWriter {
     serial: u32,
     sequence: u32,
@@ -129,11 +129,11 @@ fn opus_tags() -> Vec<u8> {
 
 pub struct Settings {
     pub bitrate: i32,
-    /// Opus-Komplexität 0–10; oberhalb von etwa 6 steigt der CPU-Bedarf deutlich, der Klang kaum noch.
+    /// Opus complexity 0-10; above about 6 CPU usage rises noticeably while the sound barely improves.
     pub complexity: i32,
 }
 
-/// Gemeinsamer hinterer Teil: PCM (beliebige Rate) -> Verstärkung -> 48 kHz -> Opus -> Ogg-Seiten.
+/// Shared back half: PCM (any rate) -> gain -> 48 kHz -> Opus -> Ogg pages.
 struct Pipeline {
     encoder: Encoder,
     writer: OggWriter,
@@ -148,7 +148,7 @@ struct Pipeline {
 }
 
 impl Pipeline {
-    /// Erzeugt die Pipeline und sendet die beiden Header-Seiten. `None`, wenn niemand mehr zuhört.
+    /// Creates the pipeline and sends the two header pages. `None` if nobody is listening anymore.
     fn new(settings: &Settings, gain: f32, emit: &mut impl FnMut(Bytes) -> bool) -> Result<Option<Self>, String> {
         let mut encoder = Encoder::new(TARGET_RATE, Channels::Stereo, Application::Audio).map_err(|e| e.to_string())?;
         encoder.set_bitrate(Bitrate::Bits(settings.bitrate)).map_err(|e| e.to_string())?;
@@ -173,7 +173,7 @@ impl Pipeline {
         }))
     }
 
-    /// Nimmt verschachteltes PCM entgegen. `false` = niemand hört mehr zu.
+    /// Accepts interleaved PCM. `false` = nobody is listening anymore.
     fn push(
         &mut self,
         samples: &[f32],
@@ -184,7 +184,7 @@ impl Pipeline {
         if self.source_rate == 0 {
             self.source_rate = rate;
             if rate != TARGET_RATE {
-                // FFT-basiert: für feste Verhältnisse wie 44,1 -> 48 kHz sehr genau und deutlich billiger als Sinc-Interpolation
+                // FFT based: very accurate for fixed ratios like 44.1 -> 48 kHz and much cheaper than sinc interpolation
                 self.resampler = Some(
                     FftFixedInOut::<f32>::new(rate as usize, TARGET_RATE as usize, RESAMPLE_CHUNK, 2)
                         .map_err(|e| format!("Resampler: {e}"))?,
@@ -238,9 +238,9 @@ impl Pipeline {
     }
 }
 
-/// Liest einen MP3/AAC/FLAC-Stream aus `rx`, wandelt ihn um und übergibt jede fertige Ogg-Seite an `emit`.
-/// `emit` gibt `false` zurück, wenn niemand mehr zuhört; dann endet die Umwandlung.
-/// Läuft blockierend und gehört auf einen eigenen Thread.
+/// Reads an MP3/AAC/FLAC stream from `rx`, converts it and hands every finished Ogg page to `emit`.
+/// `emit` returns `false` if nobody is listening anymore; the conversion then ends.
+/// Runs blocking and belongs on its own thread.
 pub fn run(rx: flume::Receiver<Bytes>, settings: Settings, mut emit: impl FnMut(Bytes) -> bool) -> Result<(), String> {
     let source = MediaSourceStream::new(Box::new(ChannelReader { rx, current: Bytes::new() }), Default::default());
     let probed = symphonia::default::get_probe()
@@ -268,7 +268,7 @@ pub fn run(rx: flume::Receiver<Bytes>, settings: Settings, mut emit: impl FnMut(
 
         let decoded = match decoder.decode(&packet) {
             Ok(d) => d,
-            // Einzelne defekte Frames überspringen (kommt bei Live-Streams nach Verbindungsproblemen vor)
+            // Skip individual broken frames (happens on live streams after connection problems)
             Err(SymphoniaError::DecodeError(_)) => continue,
             Err(e) => return Err(format!("Dekodierfehler: {e}")),
         };
@@ -289,8 +289,8 @@ pub fn run(rx: flume::Receiver<Bytes>, settings: Settings, mut emit: impl FnMut(
     }
 }
 
-/// Lautstärke-Variante: liest einen Ogg-Opus-Stream, wendet `gain` an und enkodiert neu. Dient dazu, dass alle Guilds
-/// mit gleicher Lautstärke dasselbe Ergebnis per Passthrough bekommen, statt jeweils selbst zu dekodieren und zu enkodieren.
+/// Volume variant: reads an Ogg Opus stream, applies `gain` and encodes again. This way all guilds with the same volume
+/// get the same result via passthrough instead of each decoding and encoding on its own.
 pub fn run_opus_gain(
     source: impl MediaSource + 'static,
     settings: Settings,
@@ -306,7 +306,7 @@ pub fn run_opus_gain(
 
     let mut decoder = opus2::Decoder::new(TARGET_RATE, Channels::Stereo).map_err(|e| e.to_string())?;
     let Some(mut pipeline) = Pipeline::new(&settings, gain, &mut emit)? else { return Ok(()) };
-    // Ein Opus-Paket enthält höchstens 120 ms
+    // An Opus packet contains at most 120 ms
     let mut pcm = vec![0f32; 5760 * 2];
 
     loop {
@@ -321,7 +321,7 @@ pub fn run_opus_gain(
         }
         let frames = match decoder.decode_float(packet.buf(), &mut pcm, false) {
             Ok(n) => n,
-            Err(_) => continue, // defektes Paket überspringen
+            Err(_) => continue, // skip broken packet
         };
         if !pipeline.push(&pcm[..frames * 2], 2, TARGET_RATE, &mut emit)? {
             return Ok(());
@@ -329,8 +329,8 @@ pub fn run_opus_gain(
     }
 }
 
-/// Lautstärke (0–1000 %, 100 = unverändert) -> Stufe in 0,5-dB-Schritten. Stufe 0 bedeutet unverändert.
-/// Die Quantisierung sorgt dafür, dass sich viele Guilds mit ähnlicher Lautstärke eine Variante teilen.
+/// Volume (0-1000 %, 100 = unchanged) -> level in 0.5 dB steps. Level 0 means unchanged.
+/// The quantization lets many guilds with similar volume share one variant.
 pub fn gain_step(volume_percent: u32) -> i32 {
     if volume_percent == 100 || volume_percent == 0 {
         return 0;
@@ -351,15 +351,15 @@ mod tests {
     fn gain_steps_group_similar_volumes_and_keep_100_untouched() {
         assert_eq!(gain_step(100), 0);
         assert_eq!(gain_step(25), gain_step(25));
-        // 25 % = -12,04 dB -> Stufe -24 (-12,0 dB)
+        // 25 % = -12.04 dB -> level -24 (-12.0 dB)
         assert_eq!(gain_step(25), -24);
         assert!((gain_for_step(-24) - 0.2512).abs() < 0.001);
-        // Lautstärken, die weniger als 0,25 dB auseinanderliegen, teilen sich eine Stufe
+        // Volumes less than 0.25 dB apart share a level
         assert_eq!(gain_step(50), gain_step(51));
-        // deutlich verschiedene bekommen verschiedene Stufen
+        // clearly different ones get different levels
         assert_ne!(gain_step(25), gain_step(40));
-        assert_eq!(gain_step(0), 0, "Lautstärke 0 wird im Player behandelt");
-        assert!(gain_step(200) > 0, "Verstärkung über 100 % ergibt positive Stufen");
+        assert_eq!(gain_step(0), 0, "volume 0 is handled in the player");
+        assert!(gain_step(200) > 0, "gain above 100 % gives positive levels");
     }
 
     #[test]
@@ -375,7 +375,7 @@ mod tests {
         let mut writer = OggWriter { serial: 7, sequence: 0 };
         let packet = vec![1u8; 600];
         let page = writer.page(0, 960, &packet);
-        // 600 Bytes = 2 volle Segmente + Rest 90 => 3 Segmente
+        // 600 bytes = 2 full segments + remainder 90 => 3 segments
         assert_eq!(page[26], 3);
         assert_eq!(&page[27..30], &[255, 255, 90]);
         let mut check = page.to_vec();
@@ -384,8 +384,8 @@ mod tests {
         assert_eq!(crate::hub::ogg_crc(&check), stored);
     }
 
-    /// Benchmark: `TEST_MP3=/pfad/datei.mp3 cargo test --release bench_transcode -- --ignored --nocapture`
-    /// Zeigt, wie viele CPU-Sekunden die Umwandlung pro Sekunde Audio braucht.
+    /// Benchmark: `TEST_MP3=/path/file.mp3 cargo test --release bench_transcode -- --ignored --nocapture`
+    /// Shows how many CPU seconds the conversion needs per second of audio.
     #[test]
     #[ignore]
     fn bench_transcode() {
