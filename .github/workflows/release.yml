@@ -1,7 +1,7 @@
 name: Release
 
-# Manual release, similar to `nx release`: bump the version, update CHANGELOG.md from
-# conventional commits, commit, tag, publish the Docker image and create a GitHub release.
+# Manual release, similar to `nx release`: bump the version, tag, publish the Docker image and
+# create a GitHub release whose notes are generated from the conventional commits since the last tag.
 #
 #   Actions → Release → Run workflow → pick patch / minor / major (or enter an exact version)
 
@@ -28,7 +28,7 @@ concurrency:
 
 jobs:
   prepare:
-    name: Bump, changelog, tag
+    name: Bump version, tag
     runs-on: ubuntu-latest
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     permissions:
@@ -72,19 +72,13 @@ jobs:
           sed -i "/^name = \"aerolink\"$/{n;s/^version = \".*\"/version = \"$VERSION\"/}" Cargo.lock
           git diff --stat
 
-      - name: Generate CHANGELOG.md
-        uses: orhun/git-cliff-action@v4
-        with:
-          config: cliff.toml
-          args: --tag v${{ steps.next.outputs.version }} --output CHANGELOG.md
-
       - name: Commit and tag
         env:
           VERSION: ${{ steps.next.outputs.version }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Cargo.toml Cargo.lock CHANGELOG.md
+          git add Cargo.toml Cargo.lock
           # [skip ci]: the image for this version is built by the docker job below
           git commit -m "chore(release): v$VERSION [skip ci]"
           git tag -a "v$VERSION" -m "v$VERSION"

@@ -1,4 +1,4 @@
-# git-cliff configuration: CHANGELOG.md and release notes from conventional commits.
+# git-cliff configuration: GitHub release notes from conventional commits.
 [changelog]
 header = "# Changelog\n\nAll notable changes to aerolink are documented here.\n"
 body = """
