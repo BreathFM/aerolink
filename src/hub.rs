@@ -5,7 +5,7 @@
 //! Nothing is decoded here: that happens per player in Songbird (or is skipped entirely with Opus passthrough).
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     net::IpAddr,
     io::{self, Read, Seek, SeekFrom},
     sync::{
@@ -32,6 +32,19 @@ const MAX_PLAUSIBLE_PAGE_SAMPLES: u64 = 30 * 48_000;
 const UNDERRUN_THRESHOLD_MS: u64 = 30;
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Reconnects in a row before the stream is given up (backoff 1, 2, 4 s).
+const MAX_RECONNECTS: u32 = 3;
+/// A connection that held this long counts as healthy again and resets the reconnect counter.
+const RECONNECT_RESET_AFTER: Duration = Duration::from_secs(60);
+/// How long a URL whose format could not be converted is distributed raw before conversion is tried again.
+const TRANSCODE_FAILED_TTL: Duration = Duration::from_secs(600);
+
+enum Ingest {
+    /// Ended normally (no subscribers left, file finished, shutdown).
+    Finished,
+    /// The connection broke; reconnecting may help.
+    Dropped(String),
+}
 const MAX_PAGE_SIZE: usize = 27 + 255 + 255 * 255;
 
 #[derive(Clone, Debug)]
@@ -241,7 +254,7 @@ pub struct StreamHub {
     epoch: Instant,
     shutting_down: AtomicBool,
     /// Streams that could not be converted; they are distributed raw to the players from then on.
-    transcode_failed: Mutex<HashSet<String>>,
+    transcode_failed: Mutex<HashMap<String, Instant>>,
     pub diagnostics: Arc<Diagnostics>,
 }
 
@@ -370,15 +383,20 @@ impl StreamHub {
                 let allowed_hosts = cfg.allowed_hosts.clone();
                 move |attempt| {
                     let host = attempt.url().host_str().unwrap_or_default().to_lowercase();
+                    // Host names are checked by the resolver at connect time; literal addresses never reach it.
                     let blocked = !allow_private
                         && !allowed_hosts.contains(&host)
-                        && host.parse::<IpAddr>().is_ok_and(is_blocked_ip);
+                        && literal_ip(&host).is_some_and(is_blocked_ip);
                     if attempt.previous().len() >= 3 || blocked {
                         attempt.stop()
                     } else {
                         attempt.follow()
                     }
                 }
+            }))
+            .dns_resolver(Arc::new(GuardedResolver {
+                allow_private: cfg.allow_private_hosts,
+                allowed_hosts: cfg.allowed_hosts.clone(),
             }))
             .build()
             .expect("failed to build HTTP client");
@@ -388,7 +406,7 @@ impl StreamHub {
             streams: Mutex::new(HashMap::new()),
             epoch: Instant::now(),
             shutting_down: AtomicBool::new(false),
-            transcode_failed: Mutex::new(HashSet::new()),
+            transcode_failed: Mutex::new(HashMap::new()),
             diagnostics: Arc::new(Diagnostics::default()),
         })
     }
@@ -403,6 +421,13 @@ impl StreamHub {
     }
 
     /// Number of volume variants currently running.
+    /// Whether conversion failed for this URL recently, so it is distributed raw instead.
+    fn transcode_failed(&self, url: &str) -> bool {
+        let mut failed = self.transcode_failed.lock();
+        failed.retain(|_, at| at.elapsed() < TRANSCODE_FAILED_TTL);
+        failed.contains_key(url)
+    }
+
     pub fn variant_streams(&self) -> usize {
         self.streams.lock().keys().filter(|(_, variant)| !variant.is_base()).count()
     }
@@ -424,9 +449,12 @@ impl StreamHub {
         if self.cfg.allow_private_hosts {
             return Ok(());
         }
-        let host = parsed.host_str().ok_or_else(|| "URL ohne Host".to_string())?;
+        let host = parsed.host_str().ok_or_else(|| "URL has no host".to_string())?;
         if self.cfg.allowed_hosts.iter().any(|allowed| allowed.eq_ignore_ascii_case(host)) {
             return Ok(());
+        }
+        if let Some(ip) = literal_ip(host) {
+            return if is_blocked_ip(ip) { Err("Host points to an internal address".into()) } else { Ok(()) };
         }
         let port = parsed.port_or_known_default().unwrap_or(80);
         let addrs = tokio::net::lookup_host((host, port))
@@ -443,7 +471,7 @@ impl StreamHub {
     /// `player`: whether a player (audible playback) is reading; internal readers do not count for the dropout diagnostics.
     pub async fn subscribe(self: &Arc<Self>, url: &str, variant: Variant, player: bool) -> Result<Subscription, String> {
         self.validate_url(url).await?;
-        for _ in 0..2 {
+        for attempt in 0..2 {
             let shared = self.get_or_start(url, variant);
             let mut rx = shared.ready.subscribe();
             let wait = async {
@@ -460,6 +488,9 @@ impl StreamHub {
             };
             match tokio::time::timeout(READY_TIMEOUT, wait).await {
                 Err(_) => return Err("Timed out connecting to the stream".into()),
+                // The format could not be converted: the next attempt distributes it raw, so the first caller gets
+                // the stream as well instead of an error.
+                Ok(Err(_)) if variant.is_base() && attempt == 0 && self.transcode_failed(url) => continue,
                 Ok(Err(e)) => return Err(e),
                 Ok(Ok(())) => {}
             }
@@ -566,17 +597,51 @@ impl Shared {
         Some((rx, queued))
     }
 
+    /// Reads the upstream and distributes it. A live stream that breaks off after it was running is reconnected a few
+    /// times with backoff, keeping all subscribers: otherwise every guild on this station would lose its track at once.
     async fn run(self: &Arc<Self>, hub: &Arc<StreamHub>) -> Result<(), String> {
+        let mut transcoder_tx: Option<flume::Sender<Bytes>> = None;
+        let mut failures = 0u32;
+        loop {
+            let connected_at = Instant::now();
+            let error = match self.ingest(hub, &mut transcoder_tx).await {
+                Ok(Ingest::Finished) => return Ok(()),
+                Ok(Ingest::Dropped(reason)) => reason,
+                Err(e) => return Err(e),
+            };
+            // Only a stream that already played is worth reconnecting; a broken URL fails right away.
+            let was_ready = matches!(*self.ready.borrow(), Ready::Ok);
+            let has_subs = !self.state.lock().subs.is_empty();
+            if connected_at.elapsed() >= RECONNECT_RESET_AFTER {
+                failures = 0;
+            }
+            failures += 1;
+            if !was_ready || !has_subs || failures > MAX_RECONNECTS || hub.shutting_down.load(Ordering::Relaxed) {
+                return Err(error);
+            }
+            let delay = Duration::from_secs(1 << (failures - 1));
+            warn!(url = %self.url, attempt = failures, "Upstream dropped ({error}), reconnecting in {delay:?}");
+            tokio::time::sleep(delay).await;
+        }
+    }
+
+    /// One connection to the upstream. `Dropped` means the connection broke and may be retried.
+    async fn ingest(self: &Arc<Self>, hub: &Arc<StreamHub>, transcoder_tx: &mut Option<flume::Sender<Bytes>>) -> Result<Ingest, String> {
         // Without a deadline a server that accepts the connection but never answers would block this URL for good:
         // the stream stays registered and every new subscriber runs into its ready timeout.
         let request = hub.client.get(&self.url).header("Icy-MetaData", "0").send();
-        let response = tokio::time::timeout(RESPONSE_TIMEOUT, request)
-            .await
-            .map_err(|_| "Timed out waiting for the stream's response".to_string())?
-            .map_err(|e| format!("Connection failed: {e}"))?;
+        let response = match tokio::time::timeout(RESPONSE_TIMEOUT, request).await {
+            Err(_) => return Ok(Ingest::Dropped("Timed out waiting for the stream's response".into())),
+            Ok(Err(e)) => return Ok(Ingest::Dropped(format!("Connection failed: {e}"))),
+            Ok(Ok(response)) => response,
+        };
         if !response.status().is_success() {
-            return Err(format!("Stream responded with HTTP {}", response.status()));
+            let error = format!("Stream responded with HTTP {}", response.status());
+            // Server errors are often temporary (restart of the stream server), client errors are not
+            return if response.status().is_server_error() { Ok(Ingest::Dropped(error)) } else { Err(error) };
         }
+        // Live streams have no length. A file with a length simply ends and must not be fetched again.
+        let live = response.content_length().is_none();
 
         let content_type = response
             .headers()
@@ -584,33 +649,45 @@ impl Shared {
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default()
             .to_string();
-        let transcode = hub.cfg.shared_transcode
-            && transcode::is_transcodable(&content_type)
-            && !hub.transcode_failed.lock().contains(&self.url);
-        info!(url = %self.url, %content_type, transcode, "Ingest started");
-
-        let transcoder_tx = transcode.then(|| self.start_transcoder(hub));
+        let first_connect = matches!(self.state.lock().mode, Mode::Unknown) && transcoder_tx.is_none();
+        if first_connect {
+            let transcode = hub.cfg.shared_transcode
+                && transcode::is_transcodable(&content_type)
+                && !hub.transcode_failed(&self.url);
+            info!(url = %self.url, %content_type, transcode, "Ingest started");
+            if transcode {
+                *transcoder_tx = Some(self.start_transcoder(hub));
+            }
+        } else {
+            let transcoding = transcoder_tx.is_some();
+            if transcoding != (hub.cfg.shared_transcode && transcode::is_transcodable(&content_type)) {
+                return Err(format!("Stream format changed on reconnect ({content_type})"));
+            }
+            info!(url = %self.url, "Upstream reconnected");
+        }
 
         let mut stream = response.bytes_stream();
+        // A partial page from the previous connection would corrupt the first page of this one
         let mut buf = BytesMut::new();
         let mut empty_since: Option<Instant> = None;
 
         loop {
             if hub.shutting_down.load(Ordering::Relaxed) {
-                return Ok(());
+                return Ok(Ingest::Finished);
             }
             if self.transcoder_done.load(Ordering::Relaxed) {
                 return Err("Conversion ended".into());
             }
             let chunk = match tokio::time::timeout(STALL_TIMEOUT, stream.next()).await {
-                Err(_) => return Err("Upstream stopped delivering data".into()),
-                Ok(None) => return Ok(()),
-                Ok(Some(Err(e))) => return Err(format!("Read error: {e}")),
+                Err(_) => return Ok(Ingest::Dropped("Upstream stopped delivering data".into())),
+                Ok(None) if live => return Ok(Ingest::Dropped("Upstream closed the connection".into())),
+                Ok(None) => return Ok(Ingest::Finished),
+                Ok(Some(Err(e))) => return Ok(Ingest::Dropped(format!("Read error: {e}"))),
                 Ok(Some(Ok(chunk))) => chunk,
             };
             self.last_data_ms.store(self.epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
 
-            match &transcoder_tx {
+            match transcoder_tx.as_ref() {
                 Some(tx) => {
                     if tx.send_async(chunk).await.is_err() {
                         return Err("Conversion ended".into());
@@ -628,7 +705,7 @@ impl Shared {
                 empty_since = None;
             } else if empty_since.get_or_insert_with(Instant::now).elapsed() > hub.cfg.idle_ingest_timeout {
                 debug!(url = %self.url, "No subscribers left, ending ingest");
-                return Ok(());
+                return Ok(Ingest::Finished);
             }
         }
     }
@@ -663,9 +740,11 @@ impl Shared {
         let gain = transcode::gain_for_step(variant.step);
         let spawned = std::thread::Builder::new().name("variant".into()).spawn(move || {
             let mut pacer = Pacer::new(cushion);
-            let result = transcode::run_opus_gain(base.source, transcode::Settings { bitrate, complexity }, gain, |page| {
-                pacer.wait(&page);
-                shared.push_synth(page)
+            let result = catch_panic(|| {
+                transcode::run_opus_gain(base.source, transcode::Settings { bitrate, complexity }, gain, |page| {
+                    pacer.wait(&page);
+                    shared.push_synth(page)
+                })
             });
             if let Err(e) = result {
                 warn!(url = %shared.url, "Variant ended: {e}");
@@ -705,9 +784,11 @@ impl Shared {
         let cushion = hub.cfg.stream_cushion;
         let spawned = std::thread::Builder::new().name("transcode".into()).spawn(move || {
             let mut pacer = Pacer::new(cushion);
-            let result = transcode::run(rx, transcode::Settings { bitrate, complexity }, |page| {
-                pacer.wait(&page);
-                shared.push_synth(page)
+            let result = catch_panic(|| {
+                transcode::run(rx, transcode::Settings { bitrate, complexity }, |page| {
+                    pacer.wait(&page);
+                    shared.push_synth(page)
+                })
             });
             match result {
                 Ok(()) => {}
@@ -715,7 +796,7 @@ impl Shared {
                     warn!(url = %shared.url, "Conversion failed: {e}");
                     if !shared.transcoder_emitted.load(Ordering::Relaxed) {
                         // Format could not be converted: distribute raw on the next attempt
-                        hub.transcode_failed.lock().insert(shared.url.clone());
+                        hub.transcode_failed.lock().insert(shared.url.clone(), Instant::now());
                     }
                 }
             }
@@ -987,23 +1068,78 @@ impl OggPage {
     }
 }
 
+/// A panic in a decoder must not leave the stream registered without a converter: the ingest only notices the end
+/// through `transcoder_done`, which is set after this returns.
+fn catch_panic(work: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|panic| {
+        let message = panic
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic".into());
+        Err(format!("Converter panicked: {message}"))
+    })
+}
+
+/// Parses a URL host that is a literal address. IPv6 hosts come bracketed (`[::1]`) from the URL.
+fn literal_ip(host: &str) -> Option<IpAddr> {
+    host.trim_start_matches('[').trim_end_matches(']').parse().ok()
+}
+
 fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            v4.is_loopback()
+            let [a, b, c, _] = v4.octets();
+            a == 0 // "this network", 0.0.0.0/8
+                || v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
-                || v4.is_unspecified()
                 || v4.is_broadcast()
-                || v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1])
+                || v4.is_multicast()
+                || a >= 240 // reserved
+                || a == 100 && (64..128).contains(&b) // carrier-grade NAT
+                || a == 192 && b == 0 && c == 0 // IETF protocol assignments
+                || a == 198 && (b & 0xfe) == 18 // benchmarking
         }
         IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            let embedded_v4 = || std::net::Ipv4Addr::new((seg[6] >> 8) as u8, seg[6] as u8, (seg[7] >> 8) as u8, seg[7] as u8);
             v6.is_loopback()
                 || v6.is_unspecified()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00 // unique local
+                || (seg[0] & 0xffc0) == 0xfe80 // link local
+                || (seg[0] & 0xffc0) == 0xfec0 // site local (deprecated)
                 || v6.to_ipv4_mapped().is_some_and(|v4| is_blocked_ip(IpAddr::V4(v4)))
+                // IPv4-compatible (::a.b.c.d) and NAT64 (64:ff9b::/96) reach the embedded IPv4 address
+                || seg[..6] == [0; 6] && is_blocked_ip(IpAddr::V4(embedded_v4()))
+                || seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0] && is_blocked_ip(IpAddr::V4(embedded_v4()))
         }
+    }
+}
+
+/// Resolver for the stream client that drops internal addresses at connect time. Checking only before the request
+/// would leave two gaps: DNS rebinding (the name resolves differently a moment later) and redirects to host names
+/// that point inside the network.
+struct GuardedResolver {
+    allow_private: bool,
+    allowed_hosts: Vec<String>,
+}
+
+impl reqwest::dns::Resolve for GuardedResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_lowercase();
+        let unfiltered = self.allow_private || self.allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host));
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await?
+                .filter(|addr| unfiltered || !is_blocked_ip(addr.ip()))
+                .collect();
+            if addrs.is_empty() {
+                return Err(format!("{host} resolves only to internal addresses").into());
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
     }
 }
 
@@ -1284,6 +1420,21 @@ mod tests {
         pacer.wait(&audio(9 * 960));
         assert!(late.elapsed() < Duration::from_millis(30), "a second late page must not pause again");
         assert_eq!(pacer.rebuffers, 1);
+    }
+
+    #[test]
+    fn blocks_internal_addresses() {
+        for host in [
+            "127.0.0.1", "10.1.0.4", "0.1.2.3", "224.0.0.1", "198.18.0.1", "[::1]", "[fd00::1]", "[fe80::1]",
+            "[::ffff:127.0.0.1]", "[::7f00:1]", "[64:ff9b::a01:4]",
+        ] {
+            let ip = literal_ip(host).unwrap_or_else(|| panic!("{host} is a literal"));
+            assert!(is_blocked_ip(ip), "{host} must be blocked");
+        }
+        for host in ["1.1.1.1", "[2606:4700::1111]", "[64:ff9b::101:101]"] {
+            assert!(!is_blocked_ip(literal_ip(host).unwrap()), "{host} is public");
+        }
+        assert!(literal_ip("stream.example.org").is_none());
     }
 
     #[test]

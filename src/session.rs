@@ -45,11 +45,15 @@ impl Session {
         self.ws.lock().as_ref().is_some_and(|tx| !tx.is_closed())
     }
 
-    /// Attaches a WebSocket to the session and replays missed events.
+    /// Attaches a WebSocket to the session and replays missed events. A socket that is still attached (for example a
+    /// half-open connection the client already gave up on) is replaced; its loop ends when its sender is dropped.
+    ///
+    /// Lock order everywhere: `pending`, then `ws`. Holding both makes attach, detach and emit atomic with respect to
+    /// each other, so no event lands in `pending` after it was replayed.
     pub fn attach(&self, tx: mpsc::UnboundedSender<String>) -> u64 {
-        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let mut pending = self.pending.lock();
         let mut ws = self.ws.lock();
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         for message in pending.drain(..) {
             let _ = tx.send(message);
         }
@@ -57,18 +61,38 @@ impl Session {
         generation
     }
 
-    pub fn detach(&self) {
-        *self.ws.lock() = None;
+    /// Detaches the socket of `generation`, unless a newer socket took over already (then `false`). Messages that
+    /// could not be delivered over it are kept for the resume, in their original order.
+    pub fn detach(&self, generation: u64, undelivered: Vec<String>) -> bool {
+        let mut pending = self.pending.lock();
+        let mut ws = self.ws.lock();
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return false;
+        }
+        *ws = None;
+        if self.resuming.load(Ordering::Relaxed) {
+            for message in undelivered.into_iter().rev() {
+                pending.push_front(message);
+            }
+            while pending.len() > MAX_PENDING_EVENTS {
+                pending.pop_front();
+            }
+        }
+        true
     }
 
     pub fn emit(&self, message: String) {
-        if let Some(tx) = self.ws.lock().as_ref() {
-            if tx.send(message.clone()).is_ok() {
-                return;
-            }
-        }
+        let mut pending = self.pending.lock();
+        let ws = self.ws.lock();
+        let message = match ws.as_ref() {
+            Some(tx) => match tx.send(message) {
+                Ok(()) => return,
+                Err(mpsc::error::SendError(message)) => message,
+            },
+            None => message,
+        };
+        drop(ws);
         if self.resuming.load(Ordering::Relaxed) {
-            let mut pending = self.pending.lock();
             if pending.len() >= MAX_PENDING_EVENTS {
                 pending.pop_front();
             }

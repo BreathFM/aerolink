@@ -79,6 +79,10 @@ pub struct Player {
     voice_stale: Arc<AtomicBool>,
     /// Incremented for every connect attempt; results of superseded attempts are ignored.
     voice_attempt: Arc<AtomicU64>,
+    /// Serializes updates. Subscribing to a stream can take seconds; it runs under this lock only, so GET requests and
+    /// `playerUpdate` (which need `inner`) are not held up by it.
+    updates: Mutex<()>,
+    destroyed: AtomicBool,
     inner: Mutex<Inner>,
 }
 
@@ -103,6 +107,8 @@ impl Player {
             connected: Arc::new(AtomicBool::new(false)),
             voice_stale: Arc::new(AtomicBool::new(false)),
             voice_attempt: Arc::new(AtomicU64::new(0)),
+            updates: Mutex::new(()),
+            destroyed: AtomicBool::new(false),
             inner: Mutex::new(Inner { driver, track: None, volume: 100, paused: false, voice: None, channel_id: "0".into() }),
         });
         player.register_driver_events();
@@ -129,9 +135,10 @@ impl Player {
             debug!(guild = self.guild_id, "Filters are not supported by this node and are ignored");
         }
 
-        let mut inner = self.inner.lock().await;
+        let _updates = self.updates.lock().await;
 
         if let Some(voice) = update.voice {
+            let mut inner = self.inner.lock().await;
             self.connect_voice(&mut inner, voice)?;
         }
 
@@ -139,23 +146,28 @@ impl Player {
             if volume > 1000 {
                 return Err(ApiError::bad_request("volume must be between 0 and 1000"));
             }
-            inner.volume = volume;
-            let target = inner.track.as_ref().map(|active| (active.variant, active.target_kbps));
-            match target {
-                // Different volume level: switch to the matching variant (silently, without events)
-                Some((current, kbps)) if current != self.variant_for(volume, kbps) => {
-                    self.switch_variant(&mut inner, self.variant_for(volume, kbps)).await
-                }
-                Some(_) => {
-                    if let Some(active) = &inner.track {
-                        let _ = active.handle.set_volume(self.songbird_volume(volume));
+            let switch_to = {
+                let mut inner = self.inner.lock().await;
+                inner.volume = volume;
+                match inner.track.as_ref().map(|active| (active.variant, active.target_kbps)) {
+                    // Different volume level: switch to the matching variant (silently, without events)
+                    Some((current, kbps)) if current != self.variant_for(volume, kbps) => Some(self.variant_for(volume, kbps)),
+                    Some(_) => {
+                        if let Some(active) = &inner.track {
+                            let _ = active.handle.set_volume(self.songbird_volume(volume));
+                        }
+                        None
                     }
+                    None => None,
                 }
-                None => {}
+            };
+            if let Some(variant) = switch_to {
+                self.switch_variant(variant).await;
             }
         }
 
         if let Some(paused) = update.paused {
+            let mut inner = self.inner.lock().await;
             inner.paused = paused;
             if let Some(active) = &inner.track {
                 let _ = if paused { active.handle.pause() } else { active.handle.play() };
@@ -173,13 +185,15 @@ impl Player {
             };
 
             match target {
-                None => self.stop_track(&mut inner, EndReason::Stopped),
+                None => {
+                    let mut inner = self.inner.lock().await;
+                    self.stop_track(&mut inner, EndReason::Stopped);
+                }
                 Some(info) => {
-                    if no_replace && inner.track.is_some() {
+                    if no_replace && self.inner.lock().await.track.is_some() {
                         return Ok(());
                     }
-                    self.stop_track(&mut inner, EndReason::Replaced);
-                    self.start_track(&mut inner, info).await;
+                    self.start_track(info).await;
                 }
             }
         }
@@ -297,37 +311,47 @@ impl Player {
         Active { info, handle, monitor, reason, ended, stuck_reported: false, started: Instant::now(), variant, target_kbps }
     }
 
-    async fn start_track(self: &Arc<Self>, inner: &mut Inner, info: TrackInfo) {
+    /// Subscribes to the stream without holding `inner`; the previous track keeps playing until the new one is ready.
+    async fn start_track(self: &Arc<Self>, info: TrackInfo) {
         let Some(url) = info.uri.clone() else {
+            let mut inner = self.inner.lock().await;
+            self.stop_track(&mut inner, EndReason::Replaced);
             self.fail_track(&info, "Track has no URI");
             return;
         };
 
         // The bot can append the voice channel bitrate to the URL as a fragment `#br=<kbps>`
         let (url, target_kbps) = split_stream_url(&url);
-        let variant = self.variant_for(inner.volume, target_kbps);
-        let sub = match self.hub.subscribe(&url, variant, true).await {
+        let volume = self.inner.lock().await.volume;
+        let variant = self.variant_for(volume, target_kbps);
+        let subscribed = self.hub.subscribe(&url, variant, true).await;
+
+        let mut inner = self.inner.lock().await;
+        if self.destroyed.load(Ordering::SeqCst) {
+            return;
+        }
+        self.stop_track(&mut inner, EndReason::Replaced);
+        let sub = match subscribed {
             Ok(sub) => sub,
             Err(message) => {
                 self.fail_track(&info, &message);
                 return;
             }
         };
-
-        let active = self.launch(inner, info.clone(), sub, variant, target_kbps);
+        // The volume may have changed while subscribing; the next volume update moves it to the right variant.
+        let active = self.launch(&mut inner, info.clone(), sub, variant, target_kbps);
         info!(guild = self.guild_id, volume = inner.volume, step = variant.step, kbps = variant.kbps, "Track started");
         self.emit(event("TrackStartEvent", self.guild_id, json!({ "track": track_json(&info) })));
         inner.track = Some(active);
     }
 
     /// Switches to the matching variant when the volume changes, without reporting a track end to the client.
-    async fn switch_variant(self: &Arc<Self>, inner: &mut Inner, variant: Variant) {
-        let Some((url, target_kbps)) = inner
-            .track
-            .as_ref()
-            .and_then(|active| active.info.uri.as_deref().map(|uri| (split_stream_url(uri).0, active.target_kbps)))
-        else {
-            return;
+    async fn switch_variant(self: &Arc<Self>, variant: Variant) {
+        let (url, target_kbps, ended) = {
+            let inner = self.inner.lock().await;
+            let Some(active) = inner.track.as_ref() else { return };
+            let Some(uri) = active.info.uri.as_deref() else { return };
+            (split_stream_url(uri).0, active.target_kbps, active.ended.clone())
         };
         let sub = match self.hub.subscribe(&url, variant, true).await {
             Ok(sub) => sub,
@@ -336,10 +360,15 @@ impl Player {
                 return;
             }
         };
+        let mut inner = self.inner.lock().await;
+        // The track ended or was replaced in the meantime: the new subscription is not needed anymore
+        if !inner.track.as_ref().is_some_and(|active| Arc::ptr_eq(&active.ended, &ended)) {
+            return;
+        }
         let Some(old) = inner.track.take() else { return };
         old.ended.store(true, Ordering::SeqCst);
         let _ = old.handle.stop();
-        let mut active = self.launch(inner, old.info.clone(), sub, variant, target_kbps);
+        let mut active = self.launch(&mut inner, old.info.clone(), sub, variant, target_kbps);
         // Same track for the client: keep the position running instead of jumping back to 0
         active.started = old.started;
         inner.track = Some(active);
@@ -468,6 +497,7 @@ impl Player {
     }
 
     pub async fn destroy(&self) {
+        self.destroyed.store(true, Ordering::SeqCst);
         let mut inner = self.inner.lock().await;
         self.stop_track(&mut inner, EndReason::Cleanup);
         inner.driver.leave();
