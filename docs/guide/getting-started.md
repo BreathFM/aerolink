@@ -30,7 +30,7 @@ services:
 ```
 
 ::: tip Pin a version in production
-`latest` follows every build of `main`. Use an exact tag such as `1.0.0` for production, see [Docker images](/reference/docker).
+`latest` is the newest stable release, `main` the newest unreleased build. Use an exact tag such as `1.0.0` for production, see [Docker images](/reference/docker).
 :::
 
 ## Build from source

@@ -1,6 +1,7 @@
 # Configuration
 
-aerolink is configured with environment variables only.
+aerolink is configured with environment variables only. An unset or empty variable uses its default; a value that does
+not parse (or an interval of `0`) stops the node at startup with an error instead of being replaced silently.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -14,6 +15,7 @@ aerolink is configured with environment variables only.
 | `OPUS_COMPLEXITY` | `7` | Opus encoder complexity 0–10; higher costs CPU, barely audible improvement above about 6 |
 | `IDLE_INGEST_TIMEOUT_SECONDS` | `15` | Close the upstream connection when nobody listens anymore |
 | `VOLUME_VARIANTS` | `true` | Amplify and encode once per volume level and distribute via passthrough |
+| `MAX_VARIANTS_PER_STREAM` | `8` | Volume variants per stream at most; further volumes share the nearest one |
 | `SHARED_TRANSCODE` | `true` | Convert MP3/AAC/FLAC to Opus once per stream |
 | `MAX_LATENCY_MS` | `6000` | Upper limit of buffered audio per player; beyond it playback skips to the live position |
 | `STREAM_WARMUP_MS` | `0` | Discard audio right after connecting (drops the Icecast burst) |

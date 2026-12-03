@@ -1436,7 +1436,7 @@ mod tests {
         let mut buf = [0u8; 8];
         for _ in 0..1000 {
             assert!(sub.push(Bytes::from_static(b"page"), 960));
-            src.read(&mut buf).unwrap();
+            assert_eq!(src.read(&mut buf).unwrap(), 4);
         }
         assert_eq!(queued.load(Ordering::Relaxed), 0);
         assert_eq!(src.diagnostics.skipped_ms.load(Ordering::Relaxed), 0, "nothing skipped");

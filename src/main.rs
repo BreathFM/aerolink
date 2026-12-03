@@ -38,6 +38,11 @@ pub struct AppState {
     pub system: Mutex<System>,
 }
 
+// Long-running node with many small buffers (pages, packets): mimalloc keeps fragmentation and RSS growth lower
+// than the glibc allocator.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const SHUTDOWN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Ctrl-C and SIGTERM. `docker stop` sends SIGTERM; as PID 1 without a handler the process would ignore it and be
@@ -63,8 +68,34 @@ async fn shutdown_signal() {
     }
 }
 
+/// `aerolink healthcheck`: used by the Docker HEALTHCHECK, so the image needs no curl. Asks the local node's health
+/// endpoint and exits with 0 when it answers 200.
+fn healthcheck() -> ! {
+    use std::io::{Read, Write};
+    let port = std::env::var("NODE_BIND")
+        .ok()
+        .and_then(|bind| bind.trim().parse::<std::net::SocketAddr>().ok())
+        .map_or(2333, |addr| addr.port());
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let timeout = std::time::Duration::from_secs(3);
+    let healthy = std::net::TcpStream::connect_timeout(&addr, timeout)
+        .and_then(|mut stream| {
+            stream.set_read_timeout(Some(timeout))?;
+            stream.write_all(b"GET /v4/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?;
+            let mut head = [0u8; 12];
+            stream.read_exact(&mut head)?;
+            Ok(head.starts_with(b"HTTP/1.1 200"))
+        })
+        .unwrap_or(false);
+    std::process::exit(if healthy { 0 } else { 1 });
+}
+
 #[tokio::main]
 async fn main() {
+    if std::env::args().nth(1).as_deref() == Some("healthcheck") {
+        healthcheck();
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
