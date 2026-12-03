@@ -289,7 +289,7 @@ impl Read for StreamSource {
                 }
                 Err(flume::RecvTimeoutError::Disconnected) => return Ok(0),
                 Err(flume::RecvTimeoutError::Timeout) => {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "Stream liefert keine Daten"))
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "Stream delivers no data"))
                 }
             }
         }
@@ -409,7 +409,7 @@ impl StreamHub {
             .map_err(|e| format!("Host could not be resolved: {e}"))?;
         for addr in addrs {
             if is_blocked_ip(addr.ip()) {
-                return Err("Host zeigt auf eine interne Adresse".into());
+                return Err("Host points to an internal address".into());
             }
         }
         Ok(())
@@ -429,7 +429,7 @@ impl StreamHub {
                         Ready::Pending => {}
                     }
                     if rx.changed().await.is_err() {
-                        return Err("Stream wurde beendet".to_string());
+                        return Err("Stream ended".to_string());
                     }
                 }
             };
@@ -492,7 +492,7 @@ impl StreamHub {
         tokio::spawn(async move {
             let result = if variant.is_base() { task_shared.run(&hub).await } else { task_shared.run_variant(&hub, variant).await };
             if let Err(e) = &result {
-                warn!(url = %task_shared.url, ?variant, "Stream beendet: {e}");
+                warn!(url = %task_shared.url, ?variant, "Stream ended: {e}");
             }
             task_shared.close(result.err());
             let mut streams = hub.streams.lock();
@@ -514,7 +514,7 @@ impl Shared {
         drop(state);
         self.ready.send_if_modified(|r| {
             if matches!(r, Ready::Pending) {
-                *r = Ready::Failed(error.unwrap_or_else(|| "Stream wurde beendet".into()));
+                *r = Ready::Failed(error.unwrap_or_else(|| "Stream ended".into()));
                 true
             } else {
                 false
@@ -550,7 +550,7 @@ impl Shared {
             .await
             .map_err(|e| format!("Verbindung fehlgeschlagen: {e}"))?;
         if !response.status().is_success() {
-            return Err(format!("Stream antwortet mit HTTP {}", response.status()));
+            return Err(format!("Stream responded with HTTP {}", response.status()));
         }
 
         let content_type = response
@@ -562,7 +562,7 @@ impl Shared {
         let transcode = hub.cfg.shared_transcode
             && transcode::is_transcodable(&content_type)
             && !hub.transcode_failed.lock().contains(&self.url);
-        info!(url = %self.url, %content_type, transcode, "Ingest gestartet");
+        info!(url = %self.url, %content_type, transcode, "Ingest started");
 
         let transcoder_tx = transcode.then(|| self.start_transcoder(hub));
 
@@ -575,12 +575,12 @@ impl Shared {
                 return Ok(());
             }
             if self.transcoder_done.load(Ordering::Relaxed) {
-                return Err("Umwandlung beendet".into());
+                return Err("Conversion ended".into());
             }
             let chunk = match tokio::time::timeout(STALL_TIMEOUT, stream.next()).await {
-                Err(_) => return Err("Upstream liefert keine Daten mehr".into()),
+                Err(_) => return Err("Upstream stopped delivering data".into()),
                 Ok(None) => return Ok(()),
-                Ok(Some(Err(e))) => return Err(format!("Lesefehler: {e}")),
+                Ok(Some(Err(e))) => return Err(format!("Read error: {e}")),
                 Ok(Some(Ok(chunk))) => chunk,
             };
             self.last_data_ms.store(self.epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
@@ -588,7 +588,7 @@ impl Shared {
             match &transcoder_tx {
                 Some(tx) => {
                     if tx.send_async(chunk).await.is_err() {
-                        return Err("Umwandlung beendet".into());
+                        return Err("Conversion ended".into());
                     }
                 }
                 None => {
@@ -602,7 +602,7 @@ impl Shared {
             if has_subs {
                 empty_since = None;
             } else if empty_since.get_or_insert_with(Instant::now).elapsed() > hub.cfg.idle_ingest_timeout {
-                debug!(url = %self.url, "Keine Abonnenten mehr, beende Ingest");
+                debug!(url = %self.url, "No subscribers left, ending ingest");
                 return Ok(());
             }
         }
@@ -612,7 +612,7 @@ impl Shared {
     /// All players with this volume get the result via passthrough.
     async fn run_variant(self: &Arc<Self>, hub: &Arc<StreamHub>, variant: Variant) -> Result<(), String> {
         let base = hub.subscribe(&self.url, Variant::default(), false).await?;
-        info!(url = %self.url, step = variant.step, kbps = variant.kbps, "Variante gestartet ({:+.1} dB)", variant.step as f32 * 0.5);
+        info!(url = %self.url, step = variant.step, kbps = variant.kbps, "Variant started ({:+.1} dB)", variant.step as f32 * 0.5);
 
         {
             let mut state = self.state.lock();
@@ -636,7 +636,7 @@ impl Shared {
                 shared.push_synth(page)
             });
             if let Err(e) = result {
-                warn!(url = %shared.url, "Variante beendet: {e}");
+                warn!(url = %shared.url, "Variant ended: {e}");
             }
             shared.transcoder_done.store(true, Ordering::Relaxed);
         });
@@ -652,7 +652,7 @@ impl Shared {
             if has_subs {
                 empty_since = None;
             } else if empty_since.get_or_insert_with(Instant::now).elapsed() > hub.cfg.idle_ingest_timeout {
-                debug!(url = %self.url, ?variant, "Keine Abonnenten mehr, beende Variante");
+                debug!(url = %self.url, ?variant, "No subscribers left, ending variant");
                 return Ok(());
             }
         }
@@ -680,7 +680,7 @@ impl Shared {
             match result {
                 Ok(()) => {}
                 Err(e) => {
-                    warn!(url = %shared.url, "Umwandlung fehlgeschlagen: {e}");
+                    warn!(url = %shared.url, "Conversion failed: {e}");
                     if !shared.transcoder_emitted.load(Ordering::Relaxed) {
                         // Format could not be converted: distribute raw on the next attempt
                         hub.transcode_failed.lock().insert(shared.url.clone());
@@ -1110,7 +1110,7 @@ mod tests {
         assert_eq!(out.len(), 6, "Headers of stream B must be dropped");
         assert!(out.iter().all(|p| p.serial == 1), "eine einzige Serial");
         assert_eq!(out.iter().filter(|p| p.is_bos()).count(), 1, "nur ein BOS");
-        assert!(out.iter().all(|p| p.data[5] & 0x04 == 0), "kein EOS");
+        assert!(out.iter().all(|p| p.data[5] & 0x04 == 0), "no EOS");
         let granules: Vec<u64> = out.iter().skip(2).map(|p| p.granule).collect();
         assert_eq!(granules, vec![9_000, 10_000, 10_000, 10_000 + 960], "Granule laufen weiter");
         for p in &out {
@@ -1141,7 +1141,7 @@ mod tests {
         feed(&mut state, with_serial(page(3, 654_144_000, 0, b"dddd"), 2), &mut out);
 
         let granules: Vec<u64> = out.iter().skip(2).map(|p| p.granule).collect();
-        assert_eq!(granules, vec![654_000_000, 654_048_000, 654_048_000, 654_096_000], "keine Verdopplung");
+        assert_eq!(granules, vec![654_000_000, 654_048_000, 654_048_000, 654_096_000], "no duplication");
         assert!(granules.windows(2).all(|w| w[1] >= w[0]), "monoton");
     }
 
@@ -1230,8 +1230,8 @@ mod tests {
         }
         let took = start.elapsed();
         let expected = Duration::from_millis(120 + 5 * 20);
-        assert!(took >= expected - Duration::from_millis(10), "Vorlauf und Takt fehlen: {took:?}");
-        assert!(took < Duration::from_millis(120 + 5 * 20 + 120), "zu langsam: {took:?}");
+        assert!(took >= expected - Duration::from_millis(10), "lead and clock missing: {took:?}");
+        assert!(took < Duration::from_millis(120 + 5 * 20 + 120), "too slow: {took:?}");
 
         // If a page arrives too late, no additional wait is added; the clock is adjusted
         std::thread::sleep(Duration::from_millis(200));
@@ -1280,7 +1280,7 @@ mod tests {
         let first = hub.subscribe(&url, Variant::default(), true).await.expect("erster Abonnent");
         tokio::time::sleep(Duration::from_secs(3)).await;
         let second = hub.subscribe(&url, Variant::default(), true).await.expect("late subscriber");
-        assert_eq!(hub.active_streams(), 1, "Stream muss geteilt werden");
+        assert_eq!(hub.active_streams(), 1, "stream must be shared");
 
         for (name, sub) in [("first", first), ("second", second)] {
             let input = Input::Live(LiveInput::Raw(AudioStream { input: Box::new(sub.source) }), None);

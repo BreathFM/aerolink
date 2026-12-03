@@ -43,7 +43,7 @@ impl Read for ChannelReader {
                 Ok(chunk) => self.current = chunk,
                 Err(flume::RecvTimeoutError::Disconnected) => return Ok(0),
                 Err(flume::RecvTimeoutError::Timeout) => {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "keine Daten vom Upstream"))
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "no data from the upstream"))
                 }
             }
         }
@@ -56,7 +56,7 @@ impl Read for ChannelReader {
 
 impl Seek for ChannelReader {
     fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
-        Err(io::Error::new(io::ErrorKind::Unsupported, "Live-Stream"))
+        Err(io::Error::new(io::ErrorKind::Unsupported, "Live stream"))
     }
 }
 
@@ -247,7 +247,7 @@ pub fn run(rx: flume::Receiver<Bytes>, settings: Settings, mut emit: impl FnMut(
         .format(&Hint::new(), source, &FormatOptions::default(), &MetadataOptions::default())
         .map_err(|e| format!("Format not recognized: {e}"))?;
     let mut format = probed.format;
-    let track = format.default_track().ok_or("kein Audio-Track")?.clone();
+    let track = format.default_track().ok_or("no audio track")?.clone();
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| format!("Codec not supported: {e}"))?;
@@ -260,7 +260,7 @@ pub fn run(rx: flume::Receiver<Bytes>, settings: Settings, mut emit: impl FnMut(
             Ok(p) => p,
             Err(SymphoniaError::IoError(e)) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(SymphoniaError::ResetRequired) => return Err("Format changed".into()),
-            Err(e) => return Err(format!("Lesefehler: {e}")),
+            Err(e) => return Err(format!("Read error: {e}")),
         };
         if packet.track_id() != track.id {
             continue;
@@ -270,7 +270,7 @@ pub fn run(rx: flume::Receiver<Bytes>, settings: Settings, mut emit: impl FnMut(
             Ok(d) => d,
             // Skip individual broken frames (happens on live streams after connection problems)
             Err(SymphoniaError::DecodeError(_)) => continue,
-            Err(e) => return Err(format!("Dekodierfehler: {e}")),
+            Err(e) => return Err(format!("Decode error: {e}")),
         };
 
         let spec = *decoded.spec();
@@ -302,7 +302,7 @@ pub fn run_opus_gain(
         .format(&Hint::new(), source, &FormatOptions::default(), &MetadataOptions::default())
         .map_err(|e| format!("Format not recognized: {e}"))?;
     let mut format = probed.format;
-    let track_id = format.default_track().ok_or("kein Audio-Track")?.id;
+    let track_id = format.default_track().ok_or("no audio track")?.id;
 
     let mut decoder = opus2::Decoder::new(TARGET_RATE, Channels::Stereo).map_err(|e| e.to_string())?;
     let Some(mut pipeline) = Pipeline::new(&settings, gain, &mut emit)? else { return Ok(()) };
@@ -314,7 +314,7 @@ pub fn run_opus_gain(
             Ok(p) => p,
             Err(SymphoniaError::IoError(e)) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(SymphoniaError::ResetRequired) => return Err("Format changed".into()),
-            Err(e) => return Err(format!("Lesefehler: {e}")),
+            Err(e) => return Err(format!("Read error: {e}")),
         };
         if packet.track_id() != track_id {
             continue;
@@ -406,6 +406,6 @@ mod tests {
         .unwrap();
         let cpu = started.elapsed().as_secs_f64();
         let audio = (pages.saturating_sub(2)) as f64 * 0.02;
-        println!("{audio:.1} s Audio in {cpu:.3} s => {:.2}% eines Kerns bei Echtzeit-Betrieb", cpu / audio * 100.0);
+        println!("{audio:.1} s of audio in {cpu:.3} s => {:.2}% of one core in real time", cpu / audio * 100.0);
     }
 }
