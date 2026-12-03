@@ -7,6 +7,32 @@ Audio node in Rust for Discord radio bots. It speaks the Lavalink v4 protocol (t
 drop-in replacement: in your bot only the node URI and password change. Your existing client keeps working unchanged,
 including reconnect, resume and node failover.
 
+## Highlights
+
+- **Radio-first.** Built for 24/7 stations: one upstream connection per stream, no matter how many servers listen.
+- **Cheap to run.** Opus passthrough, a single shared MP3/AAC → Opus conversion and one encode per volume level instead of one per guild.
+- **Gapless.** Track changes on chained Ogg streams (AzuraCast, Liquidsoap) do not interrupt playback.
+- **Drop-in.** Lavalink v4 REST and WebSocket protocol, including resume, so existing clients just need a new URI.
+- **Operable.** Health endpoint, drain mode for maintenance, diagnostics and capacity-aware stats.
+- **Small.** One static Rust binary in a slim Debian image, runs as a non-root user.
+
+## How it works
+
+```mermaid
+flowchart LR
+    S["Icecast / AzuraCast<br/>stream"] -->|"one HTTP connection per URL"| H
+    subgraph aerolink
+        H["Hub<br/>(Ogg pages, gapless joins)"]
+        T["Shared transcoder<br/>MP3/AAC/FLAC → Opus"]
+        V["Volume variants<br/>(one per level)"]
+        H --> T --> V
+    end
+    V -->|"Opus passthrough"| G1["Guild A"]
+    V --> G2["Guild B"]
+    V --> G3["Guild C"]
+    B["Your bot<br/>(Lavalink v4 client)"] <-->|"REST + WebSocket"| aerolink
+```
+
 ## What is different from Lavalink
 
 - **One stream per URL and node.** All guilds that listen to the same station share a single HTTP connection. The Ogg
@@ -182,6 +208,69 @@ Verified (automated or by smoke test against a real stream):
 - Interplay with the Java client in the bot (reconnect, node switching)
 - The statements about CPU, RAM and sound quality. There are no measurements; before switching, run one node alongside
   Lavalink with a few test guilds and compare CPU/RSS (`GET /v4/stats`, `docker stats`).
+
+## REST API
+
+All routes except `/v4/health` require the `Authorization: <NODE_PASSWORD>` header.
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/v4/health` | Health check without auth: `200` accepts players, `503` drain mode |
+| `GET` | `/version` | Node version |
+| `GET` | `/v4/info` | Node info |
+| `GET` | `/v4/stats` | CPU, memory, players, capacity |
+| `GET` | `/v4/diagnostics` | Dropout and skipped-audio counters |
+| `GET` | `/v4/loadtracks?identifier=<url>` | Resolve an `http(s)` stream |
+| `GET` | `/v4/decodetrack?encodedTrack=<track>` | Decode a track |
+| `GET` | `/v4/websocket` | Events, `playerUpdate` and `stats` |
+| `PATCH` | `/v4/sessions/{session}` | Configure resuming |
+| `GET` | `/v4/sessions/{session}/players` | List players |
+| `GET` `PATCH` `DELETE` | `/v4/sessions/{session}/players/{guild}` | Read, update or destroy a player |
+| `POST` | `/v4/admin/drain` | Reject new players |
+| `POST` | `/v4/admin/undrain` | Accept players again |
+
+## Docker image tags
+
+Images are published to [`ghcr.io/breathfm/aerolink`](https://github.com/orgs/BreathFM/packages/container/package/aerolink).
+
+| Tag | Meaning |
+|---|---|
+| `latest` | Latest build of `main` or the latest release |
+| `1.2.3` | Exact release, immutable, recommended for production |
+| `1.2` | Latest patch release of a minor version |
+| `sha-<commit>` | Build of one specific commit on `main` |
+
+## Releasing
+
+Releases are created from GitHub Actions, similar to `nx release`; no local tooling is needed.
+
+1. Merge your changes into `main` using [Conventional Commits](https://www.conventionalcommits.org) (`feat: …`, `fix: …`, `docs: …`, `perf: …`, `refactor: …`, `chore: …`).
+2. Open **Actions → Release → Run workflow** and pick `patch`, `minor` or `major`. Choose `custom` and enter a version to set it exactly (e.g. `1.0.0`). Tick *prerelease* for a pre-release.
+3. The workflow then:
+   - bumps the version in `Cargo.toml` and `Cargo.lock`,
+   - regenerates [`CHANGELOG.md`](CHANGELOG.md) from the commit messages (via [git-cliff](https://git-cliff.org), configured in `cliff.toml`),
+   - commits `chore(release): vX.Y.Z` and creates the annotated tag `vX.Y.Z`,
+   - runs the tests, builds the image and pushes `X.Y.Z`, `X.Y` and `latest` to GHCR with a build-provenance attestation,
+   - creates the GitHub release with the changelog section and the `docker pull` command.
+
+Pushing a `v*` tag by hand also builds and publishes the image, but does not bump versions or create a release.
+Every push to `main` additionally publishes `latest` and `sha-<commit>`.
+
+## Troubleshooting
+
+| Symptom | Likely cause |
+|---|---|
+| Container exits right away with `NODE_PASSWORD is not set` | The password is required; set `NODE_PASSWORD`. |
+| `Host could not be resolved` or a blocked host when loading a stream | The SSRF protection rejects hosts that resolve to private addresses. Add the host to `ALLOWED_HOSTS`. |
+| Client gets `401` | `Authorization` header or client password does not match `NODE_PASSWORD`. |
+| New players land on another node | The node is in drain mode (`/v4/health` returns `503`); call `POST /v4/admin/undrain`. |
+| Short audible gaps | Check `GET /v4/diagnostics`. The source is probably delivering irregularly; raise `STREAM_CUSHION_MS`. |
+| Audio runs behind after a stall | Lower `MAX_LATENCY_MS` so playback jumps back to the live position sooner. |
+
+## Contributing
+
+Issues and pull requests are welcome. Please use Conventional Commit messages (they feed the changelog) and make sure the
+tests pass: `docker build --target test .` or `cargo test`. CI runs the same tests on every pull request.
 
 ## License
 

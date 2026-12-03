@@ -1,0 +1,140 @@
+name: Release
+
+# Manual release, similar to `nx release`: bump the version, update CHANGELOG.md from
+# conventional commits, commit, tag, publish the Docker image and create a GitHub release.
+#
+#   Actions → Release → Run workflow → pick patch / minor / major (or enter an exact version)
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump
+        type: choice
+        options: [ patch, minor, major, custom ]
+        default: patch
+      version:
+        description: Exact version for "custom" (e.g. 1.0.0, without the leading v)
+        type: string
+        default: ''
+      prerelease:
+        description: Mark the GitHub release as a pre-release
+        type: boolean
+        default: false
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Bump, changelog, tag
+    runs-on: ubuntu-latest
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.next.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Calculate next version
+        id: next
+        env:
+          BUMP: ${{ inputs.bump }}
+          CUSTOM: ${{ inputs.version }}
+        run: |
+          current=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          IFS=. read -r major minor patch <<< "${current%%-*}"
+          case "$BUMP" in
+            major) next="$((major + 1)).0.0" ;;
+            minor) next="$major.$((minor + 1)).0" ;;
+            patch) next="$major.$minor.$((patch + 1))" ;;
+            custom) next="${CUSTOM#v}" ;;
+          esac
+          if ! [[ "$next" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'$next' is not a valid semver version"; exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/v$next" >/dev/null; then
+            echo "::error::Tag v$next already exists"; exit 1
+          fi
+          echo "current=$current next=$next"
+          echo "version=$next" >> "$GITHUB_OUTPUT"
+
+      - name: Bump version in Cargo.toml and Cargo.lock
+        env:
+          VERSION: ${{ steps.next.outputs.version }}
+        run: |
+          sed -i "0,/^version = \".*\"/s//version = \"$VERSION\"/" Cargo.toml
+          # the version line directly after `name = "aerolink"` in Cargo.lock
+          sed -i "/^name = \"aerolink\"$/{n;s/^version = \".*\"/version = \"$VERSION\"/}" Cargo.lock
+          git diff --stat
+
+      - name: Generate CHANGELOG.md
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: cliff.toml
+          args: --tag v${{ steps.next.outputs.version }} --output CHANGELOG.md
+
+      - name: Commit and tag
+        env:
+          VERSION: ${{ steps.next.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock CHANGELOG.md
+          # [skip ci]: the image for this version is built by the docker job below
+          git commit -m "chore(release): v$VERSION [skip ci]"
+          git tag -a "v$VERSION" -m "v$VERSION"
+          git push origin HEAD "v$VERSION"
+
+  docker:
+    name: Test and publish image
+    needs: prepare
+    permissions:
+      contents: read
+      packages: write
+      attestations: write
+      id-token: write
+    uses: ./.github/workflows/docker.yml
+    with:
+      ref: v${{ needs.prepare.outputs.version }}
+      version: ${{ needs.prepare.outputs.version }}
+
+  github-release:
+    name: GitHub release
+    needs: [ prepare, docker ]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: v${{ needs.prepare.outputs.version }}
+          fetch-depth: 0
+
+      - name: Release notes
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: cliff.toml
+          args: --latest --strip header --output RELEASE_NOTES.md
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          {
+            echo
+            echo "## Docker image"
+            echo
+            echo '```'
+            echo "docker pull ghcr.io/${GITHUB_REPOSITORY,,}:$VERSION"
+            echo '```'
+          } >> RELEASE_NOTES.md
+          flags=()
+          [ "$PRERELEASE" = "true" ] && flags+=(--prerelease)
+          gh release create "v$VERSION" --title "v$VERSION" --notes-file RELEASE_NOTES.md "${flags[@]}"
