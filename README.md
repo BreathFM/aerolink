@@ -1,6 +1,6 @@
 # aerolink
 
-Audio-Node in Rust für Discord-Radio-Bots. Er spricht das Lavalink-v4-Protokoll (soweit der Bot es nutzt), ist also ein
+Audio-Node in Rust für Discord-Radio-Bots. Er spricht das Lavalink-v4-Protokoll (den Teil, den Radio-Bots brauchen), ist also ein
 Drop-in-Ersatz: Im Bot ändert sich nur die Node-URI und das Passwort, der bestehende Client mit Reconnect, Resume,
 Node-Wechsel und `LAVALINK_PREFERRED_NODES` arbeitet unverändert weiter.
 
@@ -76,6 +76,79 @@ Oder ohne Docker: `cargo run --release` (benötigt `cmake` und einen C-Compiler 
 
 Im Bot (`bot.env`): Node wie einen Lavalink-Node eintragen, z. B. `LAVALINK_NODE_SERVER1_URI=http://aerolink:2333` und
 `LAVALINK_NODE_SERVER1_PASSWORD=<NODE_PASSWORD>`. Zum Vergleich kann der Node parallel zu Lavalink als zweite Node laufen.
+
+## Verwendung
+
+### 1. Node starten
+
+```yaml
+# docker-compose.yml
+services:
+  aerolink:
+    image: ghcr.io/breathfm/aerolink:latest
+    restart: unless-stopped
+    environment:
+      NODE_PASSWORD: ${AEROLINK_PASSWORD:?setzen}   # Pflicht, kein Default
+      # ALLOWED_HOSTS: stream.example.com           # nur nötig, wenn der Stream-Host intern auflöst
+    ports:
+      - "2333:2333"
+```
+
+Das Image wird bei jedem Push auf `master` von GitHub Actions gebaut und nach GHCR veröffentlicht
+(Tags: `latest`, `x.y.z` bei Releases, `sha-<commit>`). Prüfen: `curl http://localhost:2333/v4/health` liefert `200`.
+
+### 2. Bot verbinden
+
+aerolink spricht das Lavalink-v4-Protokoll. Jeder Lavalink-v4-Client verbindet sich wie mit einem normalen Lavalink-Server,
+du änderst nur URI und Passwort:
+
+| Einstellung | Wert |
+|---|---|
+| Host / URI | `http://aerolink:2333` (bzw. `ws://…` je nach Client) |
+| Passwort | der Wert von `NODE_PASSWORD` |
+| Pfad | `/v4/websocket` (Standard) |
+
+Getestet mit dem Java-[lavalink-client](https://github.com/lavalink-devs/lavalink-client). Andere v4-Clients
+(z. B. Lavalink4J, Shoukaku, Wavelink) sollten funktionieren, solange sie nur die unten genannten Funktionen nutzen. Dafür gibt es noch keine Tests.
+
+```java
+// lavalink-client (Java)
+client.addNode(new NodeOptions.Builder()
+        .setName("aerolink")
+        .setServerUri("http://aerolink:2333")
+        .setPassword(System.getenv("AEROLINK_PASSWORD"))
+        .build());
+```
+
+Wiedergabe: einen Stream per `/v4/loadtracks?identifier=https://…` laden und den `encoded`-Wert dem Player geben,
+wie bei Lavalink. Reconnect, Resume und Node-Wechsel des Clients laufen unverändert.
+
+### 3. Zusammen mit Lavalink betreiben
+
+aerolink muss Lavalink nicht komplett ersetzen. Du kannst beide Nodes im selben Client eintragen und die Aufgaben aufteilen:
+
+- **aerolink** für Radio-/Icecast-/AzuraCast-Streams (`http(s)`): ein Upstream pro URL, Opus-Passthrough, geteilte Transcodierung.
+- **Lavalink** für alles, was aerolink nicht kann: YouTube & Co. (Plugins), Seek, Filter.
+
+Der Client verteilt neue Player nach Last. Um Radio-Streams auf aerolink zu halten, reicht es, in deinem Bot für diese Tracks
+den Node gezielt auszuwählen (z. B. per bevorzugtem Node), statt den Client frei verteilen zu lassen. Fällt ein Node aus,
+wechselt der Client wie gewohnt auf einen anderen.
+
+### 4. Wartung
+
+```
+curl -X POST -H "Authorization: $NODE_PASSWORD" http://aerolink:2333/v4/admin/drain     # keine neuen Player mehr
+curl -X POST -H "Authorization: $NODE_PASSWORD" http://aerolink:2333/v4/admin/undrain   # wieder aufnehmen
+curl -H "Authorization: $NODE_PASSWORD" http://aerolink:2333/v4/stats                   # Last, Player, Kapazität
+```
+
+### 5. Selbst bauen
+
+```
+docker build -t aerolink .                 # Image
+docker build --target test .               # nur Unit-Tests
+cargo run --release                        # ohne Docker (cmake + C-Compiler nötig)
+```
 
 ## Was unterstützt wird
 
