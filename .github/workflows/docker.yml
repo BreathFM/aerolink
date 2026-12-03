@@ -82,6 +82,8 @@ jobs:
         with:
           context: .
           push: ${{ github.event_name != 'pull_request' }}
+          build-args: |
+            VERSION=${{ inputs.version || (github.ref_type == 'tag' && startsWith(github.ref_name, 'v') && substring(github.ref_name, 1)) || '' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=aerolink

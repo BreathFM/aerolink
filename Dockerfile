@@ -9,6 +9,14 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock* ./
 COPY src ./src
 
+# Releases are tagged without a version commit on main; the tag's version is injected here
+# so the version endpoints and the startup log report it.
+ARG VERSION=
+RUN if [ -n "$VERSION" ]; then \
+      sed -i "0,/^version = \".*\"/s//version = \"$VERSION\"/" Cargo.toml \
+      && sed -i "/^name = \"aerolink\"\$/{n;s/^version = \".*\"/version = \"$VERSION\"/}" Cargo.lock; \
+    fi
+
 # The cargo registry and target/ live in BuildKit cache mounts: dependencies are
 # reused between builds (and between the builder/test stages).
 RUN --mount=type=cache,target=/usr/local/cargo/registry \

@@ -247,12 +247,12 @@ Releases are created from GitHub Actions, similar to `nx release`; no local tool
 1. Merge your changes into `main` using [Conventional Commits](https://www.conventionalcommits.org) (`feat: …`, `fix: …`, `docs: …`, `perf: …`, `refactor: …`, `chore: …`).
 2. Open **Actions → Release → Run workflow** and pick `patch`, `minor` or `major`. Choose `custom` and enter a version to set it exactly (e.g. `1.0.0`). Tick *prerelease* for a pre-release.
 3. The workflow then:
-   - bumps the version in `Cargo.toml` and `Cargo.lock`,
-   - commits `chore(release): vX.Y.Z` and creates the annotated tag `vX.Y.Z`,
+   - calculates the next version from the latest `v*` tag,
+   - creates the annotated tag `vX.Y.Z` on `main` (no commit; `main` is protected and the version is injected into the image build),
    - runs the tests, builds the image and pushes `X.Y.Z`, `X.Y` and `latest` to GHCR with a build-provenance attestation,
    - creates the GitHub release. Its notes are generated from the commit messages since the previous tag (via [git-cliff](https://git-cliff.org), configured in `cliff.toml`), grouped into features, fixes, etc., plus the `docker pull` command. There is no `CHANGELOG.md` file; the releases page is the changelog.
 
-Pushing a `v*` tag by hand also builds and publishes the image, but does not bump versions or create a release.
+Pushing a `v*` tag by hand also builds and publishes the image, but does not create a release.
 Every push to `main` additionally publishes `latest` and `sha-<commit>`.
 
 ## Troubleshooting

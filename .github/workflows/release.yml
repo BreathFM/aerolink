@@ -1,6 +1,6 @@
 name: Release
 
-# Manual release, similar to `nx release`: bump the version, tag, publish the Docker image and
+# Manual release, similar to `nx release`: calculate the next version, tag, publish the Docker image and
 # create a GitHub release whose notes are generated from the conventional commits since the last tag.
 #
 #   Actions → Release → Run workflow → pick patch / minor / major (or enter an exact version)
@@ -28,7 +28,7 @@ concurrency:
 
 jobs:
   prepare:
-    name: Bump version, tag
+    name: Version and tag
     runs-on: ubuntu-latest
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     permissions:
@@ -46,7 +46,10 @@ jobs:
           BUMP: ${{ inputs.bump }}
           CUSTOM: ${{ inputs.version }}
         run: |
-          current=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          # main is protected, so releases never commit to it: the version lives in the tag
+          # and is injected into the build (see the VERSION build arg in the Dockerfile).
+          last=$(git tag --list 'v[0-9]*' --sort=-v:refname | head -n1)
+          current=${last#v}; current=${current:-0.0.0}
           IFS=. read -r major minor patch <<< "${current%%-*}"
           case "$BUMP" in
             major) next="$((major + 1)).0.0" ;;
@@ -63,26 +66,14 @@ jobs:
           echo "current=$current next=$next"
           echo "version=$next" >> "$GITHUB_OUTPUT"
 
-      - name: Bump version in Cargo.toml and Cargo.lock
-        env:
-          VERSION: ${{ steps.next.outputs.version }}
-        run: |
-          sed -i "0,/^version = \".*\"/s//version = \"$VERSION\"/" Cargo.toml
-          # the version line directly after `name = "aerolink"` in Cargo.lock
-          sed -i "/^name = \"aerolink\"$/{n;s/^version = \".*\"/version = \"$VERSION\"/}" Cargo.lock
-          git diff --stat
-
-      - name: Commit and tag
+      - name: Tag
         env:
           VERSION: ${{ steps.next.outputs.version }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Cargo.toml Cargo.lock
-          # [skip ci]: the image for this version is built by the docker job below
-          git commit -m "chore(release): v$VERSION [skip ci]"
           git tag -a "v$VERSION" -m "v$VERSION"
-          git push origin HEAD "v$VERSION"
+          git push origin "v$VERSION"
 
   docker:
     name: Test and publish image
