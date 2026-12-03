@@ -52,8 +52,11 @@ struct Active {
     ended: Arc<AtomicBool>,
     stuck_reported: bool,
     started: Instant,
-    /// Subscribed form of the stream (volume level and target bitrate; default = base stream).
+    /// Form of the stream this player wants (volume level and target bitrate; default = base stream).
     variant: Variant,
+    /// Form it actually gets. Differs from `variant` when the stream has reached its variant limit; the rest of the
+    /// gain is then applied in the player.
+    served: Variant,
     /// Voice channel bitrate requested by the bot in kbit/s (0 = none).
     target_kbps: u32,
 }
@@ -154,7 +157,7 @@ impl Player {
                     Some((current, kbps)) if current != self.variant_for(volume, kbps) => Some(self.variant_for(volume, kbps)),
                     Some(_) => {
                         if let Some(active) = &inner.track {
-                            let _ = active.handle.set_volume(self.songbird_volume(volume));
+                            let _ = active.handle.set_volume(self.songbird_volume(volume, active.variant, active.served));
                         }
                         None
                     }
@@ -278,20 +281,32 @@ impl Player {
         Variant { step, kbps: if useful { target_kbps } else { 0 } }
     }
 
-    /// Volume in the Songbird track: for variants the gain is already in the stream (1.0 allows passthrough).
-    fn songbird_volume(&self, volume: u32) -> f32 {
+    /// Volume in the Songbird track: for variants the gain is already in the stream (1.0 allows passthrough). If the
+    /// player got a nearby variant instead of its own, only the difference is applied here.
+    fn songbird_volume(&self, volume: u32, wanted: Variant, served: Variant) -> f32 {
         if self.cfg.volume_variants && volume != 0 {
-            1.0
+            if wanted.step == served.step {
+                1.0
+            } else {
+                transcode::gain_for_step(wanted.step - served.step)
+            }
         } else {
             volume as f32 / 100.0
         }
     }
 
     /// Starts playback of a subscribed stream in the Songbird driver and attaches the track events.
-    fn launch(self: &Arc<Self>, inner: &mut Inner, info: TrackInfo, sub: Subscription, variant: Variant, target_kbps: u32) -> Active {
+    fn launch(
+        self: &Arc<Self>,
+        inner: &mut Inner,
+        info: TrackInfo,
+        sub: Subscription,
+        (variant, served): (Variant, Variant),
+        target_kbps: u32,
+    ) -> Active {
         let Subscription { source, monitor } = sub;
         let input = Input::Live(LiveInput::Raw(AudioStream { input: Box::new(source) }), None);
-        let mut track = Track::new(input).volume(self.songbird_volume(inner.volume));
+        let mut track = Track::new(input).volume(self.songbird_volume(inner.volume, variant, served));
         if inner.paused {
             track = track.pause();
         }
@@ -308,7 +323,7 @@ impl Player {
         let _ = handle.add_event(Event::Track(TrackEvent::End), handler.clone());
         let _ = handle.add_event(Event::Track(TrackEvent::Error), handler);
 
-        Active { info, handle, monitor, reason, ended, stuck_reported: false, started: Instant::now(), variant, target_kbps }
+        Active { info, handle, monitor, reason, ended, stuck_reported: false, started: Instant::now(), variant, served, target_kbps }
     }
 
     /// Subscribes to the stream without holding `inner`; the previous track keeps playing until the new one is ready.
@@ -324,7 +339,8 @@ impl Player {
         let (url, target_kbps) = split_stream_url(&url);
         let volume = self.inner.lock().await.volume;
         let variant = self.variant_for(volume, target_kbps);
-        let subscribed = self.hub.subscribe(&url, variant, true).await;
+        let served = self.hub.resolve_variant(&url, variant);
+        let subscribed = self.hub.subscribe(&url, served, true).await;
 
         let mut inner = self.inner.lock().await;
         if self.destroyed.load(Ordering::SeqCst) {
@@ -339,7 +355,7 @@ impl Player {
             }
         };
         // The volume may have changed while subscribing; the next volume update moves it to the right variant.
-        let active = self.launch(&mut inner, info.clone(), sub, variant, target_kbps);
+        let active = self.launch(&mut inner, info.clone(), sub, (variant, served), target_kbps);
         info!(guild = self.guild_id, volume = inner.volume, step = variant.step, kbps = variant.kbps, "Track started");
         self.emit(event("TrackStartEvent", self.guild_id, json!({ "track": track_json(&info) })));
         inner.track = Some(active);
@@ -353,7 +369,8 @@ impl Player {
             let Some(uri) = active.info.uri.as_deref() else { return };
             (split_stream_url(uri).0, active.target_kbps, active.ended.clone())
         };
-        let sub = match self.hub.subscribe(&url, variant, true).await {
+        let served = self.hub.resolve_variant(&url, variant);
+        let sub = match self.hub.subscribe(&url, served, true).await {
             Ok(sub) => sub,
             Err(message) => {
                 warn!(guild = self.guild_id, "Switching variant failed: {message}");
@@ -368,7 +385,7 @@ impl Player {
         let Some(old) = inner.track.take() else { return };
         old.ended.store(true, Ordering::SeqCst);
         let _ = old.handle.stop();
-        let mut active = self.launch(&mut inner, old.info.clone(), sub, variant, target_kbps);
+        let mut active = self.launch(&mut inner, old.info.clone(), sub, (variant, served), target_kbps);
         // Same track for the client: keep the position running instead of jumping back to 0
         active.started = old.started;
         inner.track = Some(active);

@@ -18,6 +18,8 @@ pub struct Config {
     pub shared_transcode: bool,
     /// Decode/encode once per volume level and pass through, instead of once per player.
     pub volume_variants: bool,
+    /// Volume variants per stream at most; further volumes share the nearest one.
+    pub max_variants_per_stream: usize,
     /// Audio dropped right after connecting (Icecast sends a burst of already played data).
     pub stream_warmup: Duration,
     /// Upper limit of buffered audio per subscriber; beyond it playback skips to the live position.
@@ -64,6 +66,7 @@ impl Config {
             allow_private_hosts: var("ALLOW_PRIVATE_HOSTS", false)?,
             shared_transcode: var("SHARED_TRANSCODE", true)?,
             volume_variants: var("VOLUME_VARIANTS", true)?,
+            max_variants_per_stream: var("MAX_VARIANTS_PER_STREAM", 8)?,
             stream_warmup: Duration::from_millis(var("STREAM_WARMUP_MS", 0)?),
             max_latency: Duration::from_millis(var("MAX_LATENCY_MS", 6000)?),
             stream_cushion: Duration::from_millis(var("STREAM_CUSHION_MS", 500)?),
