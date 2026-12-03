@@ -2,7 +2,7 @@
 
 Audio-Node in Rust für Discord-Radio-Bots. Er spricht das Lavalink-v4-Protokoll (den Teil, den Radio-Bots brauchen), ist also ein
 Drop-in-Ersatz: Im Bot ändert sich nur die Node-URI und das Passwort, der bestehende Client mit Reconnect, Resume,
-Node-Wechsel und `LAVALINK_PREFERRED_NODES` arbeitet unverändert weiter.
+Node-Wechsel arbeitet unverändert weiter.
 
 ## Was anders ist als bei Lavalink
 
