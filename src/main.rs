@@ -50,7 +50,7 @@ async fn main() {
     let cfg = match Config::from_env() {
         Ok(cfg) => Arc::new(cfg),
         Err(e) => {
-            error!("Ungültige Konfiguration: {e}");
+            error!("Invalid configuration: {e}");
             std::process::exit(2);
         }
     };
@@ -69,11 +69,11 @@ async fn main() {
     let listener = match tokio::net::TcpListener::bind(cfg.bind).await {
         Ok(l) => l,
         Err(e) => {
-            error!("Konnte {} nicht binden: {e}", cfg.bind);
+            error!("Could not bind {}: {e}", cfg.bind);
             std::process::exit(1);
         }
     };
-    info!("aerolink {} lauscht auf {}", env!("CARGO_PKG_VERSION"), cfg.bind);
+    info!("aerolink {} listening on {}", env!("CARGO_PKG_VERSION"), cfg.bind);
 
     let shutdown_state = state.clone();
     let result = axum::serve(listener, app)

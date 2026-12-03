@@ -1,85 +1,85 @@
 # aerolink
 
-Audio-Node in Rust für Discord-Radio-Bots. Er spricht das Lavalink-v4-Protokoll (den Teil, den Radio-Bots brauchen), ist also ein
-Drop-in-Ersatz: Im Bot ändert sich nur die Node-URI und das Passwort, der bestehende Client mit Reconnect, Resume,
-Node-Wechsel arbeitet unverändert weiter.
+[![Docker image](https://github.com/BreathFM/aerolink/actions/workflows/docker.yml/badge.svg)](https://github.com/BreathFM/aerolink/actions/workflows/docker.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-4ccdc9.svg)](LICENSE)
 
-## Was anders ist als bei Lavalink
+Audio node in Rust for Discord radio bots. It speaks the Lavalink v4 protocol (the part radio bots need), so it is a
+drop-in replacement: in your bot only the node URI and password change. Your existing client keeps working unchanged,
+including reconnect, resume and node failover.
 
-- **Ein Stream pro URL und Node.** Alle Guilds, die denselben Sender hören, teilen sich eine einzige HTTP-Verbindung. Der
-  Ogg-Container wird seitenweise verteilt; wer später dazukommt, bekommt die Header und steigt an der nächsten sauberen
-  Seitengrenze ein.
-- **Verkettete Ogg-Streams (Titelwechsel) ohne Lücke.** AzuraCast/Liquidsoap hängt bei jedem Titel einen neuen logischen Ogg-Stream an.
-  Symphonia beendet den Track an dieser Grenze, der Bot müsste ihn neu starten. Der Hub fügt die Streams zu einem durchgehenden
-  zusammen (gleiche Serial, Header des Folgestreams verworfen, Granule fortlaufend, EOS-Flag entfernt).
-- **MP3/AAC/FLAC werden einmal pro Stream nach Opus umgewandelt** (Dekodieren, hochwertiges Resampling auf 48 kHz, Opus-Encoder)
-  und danach wie ein Opus-Mount per Passthrough an alle Guilds verteilt. Ohne das würde jede Guild selbst dekodieren, resamplen
-  und enkodieren. Die Umwandlung wurde gegen den echten MP3-Mount geprüft: Wellenform-Korrelation 0,99 zum Original, gleiche
-  Spektralspitzen, Pegel ±0,2 dB. Lässt sich ein Format nicht umwandeln, wird der Stream roh verteilt (Player dekodieren selbst).
-  Abschaltbar mit `SHARED_TRANSCODE=false`. CPU-Bedarf gemessen: etwa 1,4 % eines Kerns pro umgewandeltem Stream (FFT-Resampler statt
-  Sinc: 4,1 % → 1,4 %), unabhängig von der Zahl der Guilds. Opus-Mounts brauchen im Passthrough dagegen nur etwa 0,8 %.
-- **Lautstärke-Varianten.** Der Bot startet Guilds standardmäßig mit Lautstärke 25 (Dashboard: 1–100), der Opus-Passthrough greift aber
-  nur bei 100 %. Statt dass jeder Player selbst dekodiert, skaliert und enkodiert, gibt es pro Stream und Lautstärkestufe **eine**
-  Variante: einmal dekodieren, verstärken, enkodieren, danach Passthrough an alle Guilds mit dieser Stufe. Die Stufen sind in
-  0,5-dB-Schritten quantisiert (nicht hörbar), Lautstärken wie 50 und 51 teilen sich eine Variante. Änderungen der Lautstärke wechseln
-  den Player still auf die passende Variante (kein Track-Ende-Event). Gemessen: −12,01 dB bei erwarteten −12,00 dB, Korrelation 0,996.
-  Abschaltbar mit `VOLUME_VARIANTS=false` (dann skaliert Songbird pro Player).
-- **Bitrate des Voice-Channels.** Der Bot wählt den Mount passend zur Channel-Bitrate (kleinster Mount, der sie erreicht; bei
-  Gleichstand Opus) und hängt `#br=<kbit/s>` an die URL, wenn der Mount darüber liegt. Der Node enkodiert diese Variante nur mit
-  der Channel-Bitrate (z. B. 64 statt 128 kbit/s), das spart Upload-Bandbreite pro Guild. Das Fragment wird nie an den
-  Stream-Server gesendet; eine Ziel-Bitrate ab `OPUS_BITRATE` wird ignoriert (bringt nichts).
-- **Fester Puffer (Cushion).** Von Node selbst erzeugte Streams (Lautstärke-Varianten, MP3-Umwandlung) werden um `STREAM_CUSHION_MS`
-  verzögert und danach gleichmäßig im 20-ms-Takt ausgegeben. Das fängt die Unregelmäßigkeiten der Quelle ab; ohne Puffer wurde jede
-  verspätete Quellseite zur hörbaren Pause (im Test alle 1–2 s 35–312 ms). `0` schaltet den Puffer ab.
-- **Latenzgrenze pro Player.** Staut sich nach einem Aussetzer Audio an, springt die Wiedergabe auf den Live-Stand
-  (`MAX_LATENCY_MS`), statt dauerhaft hinterherzulaufen.
-- **Kapazität in den Stats.** `stats.cpu.cores` und `memory.reservable` sind die Limits des Containers (cgroup). Der Bot verteilt neue
-  Player danach: `gewicht = sqrt(kerne × RAM in GiB)`, ein Node mit 3 Kernen/4 GB bekommt etwa 2,4× so viele Player wie einer mit
-  1 Kern/2 GB. Fällt ein Node aus, übernehmen die übrigen alles.
-- **Opus-Passthrough.** Bei Ogg-Opus-Mounts (48 kHz, Stereo) und Lautstärke 100 reicht Songbird die Opus-Pakete ohne
-  Decoding, Resampling und Re-Encoding an Discord durch. Das ist verlustfrei und der günstigste Pfad.
-  Bei Lautstärke ≠ 100 oder Nicht-Opus-Quellen wird pro Guild dekodiert, skaliert und neu enkodiert.
-- **Drain-Modus für Wartung.** `POST /v4/admin/drain` lehnt neue Player ab und meldet dem Client volle Last, damit neue
-  Player auf andere Nodes gehen; laufende bleiben bestehen. `POST /v4/admin/undrain` hebt das auf.
-- **`GET /v4/health`** ohne Authentifizierung für Docker-Healthchecks und Load-Balancer: `200` = nimmt Player an,
-  `503` = Drain-Modus.
-- **Resume** mit gepufferten Events (bis 512), wie bei Lavalink.
-- Rust/Songbird mit DAVE-Unterstützung (Discords Ende-zu-Ende-Verschlüsselung für Voice).
+## What is different from Lavalink
 
-## Starten
+- **One stream per URL and node.** All guilds that listen to the same station share a single HTTP connection. The Ogg
+  container is distributed page by page; late joiners get the headers and join at the next clean page boundary.
+- **Chained Ogg streams (track changes) without a gap.** AzuraCast/Liquidsoap appends a new logical Ogg stream for every
+  track. Symphonia ends the track at that boundary, so the bot would have to restart it. The hub joins the streams into one
+  continuous stream (same serial, headers of the following stream dropped, granule position continued, EOS flag removed).
+- **MP3/AAC/FLAC are converted to Opus once per stream** (decode, high-quality resampling to 48 kHz, Opus encoder) and then
+  passed through to all guilds like an Opus mount. Without this, every guild would decode, resample and encode on its own.
+  The conversion was verified against a real MP3 mount: waveform correlation 0.99 with the original, identical spectral
+  peaks, level within ±0.2 dB. If a format cannot be converted, the stream is distributed raw (players decode on their own).
+  Can be disabled with `SHARED_TRANSCODE=false`. Measured CPU cost: about 1.4 % of one core per converted stream (FFT
+  resampler instead of sinc: 4.1 % → 1.4 %), independent of the number of guilds. Opus mounts need only about 0.8 % in
+  passthrough.
+- **Volume variants.** Bots usually start guilds at a volume below 100, but Opus passthrough only applies at 100 %. Instead of
+  every player decoding, scaling and encoding on its own, there is **one** variant per stream and volume level: decode,
+  amplify and encode once, then pass through to all guilds with that level. Levels are quantized in 0.5 dB steps (inaudible),
+  so volumes like 50 and 51 share a variant. Volume changes silently switch the player to the matching variant (no track-end
+  event). Measured: −12.01 dB for an expected −12.00 dB, correlation 0.996. Can be disabled with `VOLUME_VARIANTS=false`
+  (Songbird then scales per player).
+- **Voice channel bitrate.** The client can pick the mount that matches the channel bitrate (smallest mount that reaches it;
+  Opus on a tie) and append `#br=<kbit/s>` to the URL if the mount is above it. The node then encodes that variant only at
+  the channel bitrate (e.g. 64 instead of 128 kbit/s), which saves upload bandwidth per guild. The fragment is never sent to the
+  stream server; a target bitrate at or above `OPUS_BITRATE` is ignored (it would not help).
+- **Fixed buffer (cushion).** Streams generated by the node itself (volume variants, MP3 conversion) are delayed by
+  `STREAM_CUSHION_MS` and then emitted evenly on a 20 ms clock. This absorbs source irregularities; without a buffer every late
+  source page became an audible pause (in tests 35–312 ms every 1–2 s). `0` disables the buffer.
+- **Latency limit per player.** If audio piles up after a stall, playback jumps to the live position (`MAX_LATENCY_MS`)
+  instead of lagging behind permanently.
+- **Capacity in the stats.** `stats.cpu.cores` and `memory.reservable` are the container (cgroup) limits. A client can
+  distribute new players accordingly, e.g. `weight = sqrt(cores × RAM in GiB)`: a node with 3 cores / 4 GB gets about 2.4× as
+  many players as one with 1 core / 2 GB. If a node fails, the others take over everything.
+- **Opus passthrough.** For Ogg Opus mounts (48 kHz, stereo) at volume 100, Songbird hands the Opus packets to Discord
+  without decoding, resampling or re-encoding. This is lossless and the cheapest path. At volume ≠ 100 or for non-Opus sources
+  each guild decodes, scales and re-encodes.
+- **Drain mode for maintenance.** `POST /v4/admin/drain` rejects new players and reports full load to the client so new
+  players go to other nodes; running ones stay. `POST /v4/admin/undrain` reverts it.
+- **`GET /v4/health`** without authentication for Docker health checks and load balancers: `200` = accepts players,
+  `503` = drain mode.
+- **Resume** with buffered events (up to 512), like Lavalink.
+- Rust/Songbird with DAVE support (Discord's end-to-end encryption for voice).
+
+## Quick start
 
 ```
-export NODE_PASSWORD=<zufälliges Passwort>   # Pflicht, kein Default
-docker run -e NODE_PASSWORD=... -p 2333:2333 ghcr.io/breathfm/aerolink:latest
+export NODE_PASSWORD=<random password>   # required, no default
+docker run -e NODE_PASSWORD -p 2333:2333 ghcr.io/breathfm/aerolink:latest
 ```
 
-Oder ohne Docker: `cargo run --release` (benötigt `cmake` und einen C-Compiler für die Opus-Bibliothek).
+Or without Docker: `cargo run --release` (needs `cmake` and a C compiler for the Opus library).
 
-| Variable | Default | Bedeutung |
+| Variable | Default | Meaning |
 |---|---|---|
-| `NODE_PASSWORD` | – (Pflicht) | Passwort für REST und WebSocket |
-| `NODE_BIND` | `0.0.0.0:2333` | Adresse |
-| `PLAYER_UPDATE_INTERVAL_SECONDS` | `5` | Takt der `playerUpdate`-Nachrichten |
-| `STATS_INTERVAL_SECONDS` | `60` | Takt der `stats`-Nachrichten |
-| `TRACK_STUCK_THRESHOLD_MS` | `10000` | Stille vom Upstream, bevor `TrackStuckEvent` kommt |
-| `OPUS_BITRATE` | `128000` | Bitrate, wenn neu enkodiert werden muss (auch für die MP3→Opus-Umwandlung) |
-| `STREAM_CUSHION_MS` | `500` | Fester Vorlauf der vom Node erzeugten Streams gegen Quell-Jitter; `0` = kein Puffer |
-| `OPUS_COMPLEXITY` | `7` | Opus-Encoder-Komplexität 0–10; höher kostet CPU, bringt ab etwa 6 kaum hörbare Verbesserung |
-| `IDLE_INGEST_TIMEOUT_SECONDS` | `15` | Upstream-Verbindung schließen, wenn niemand mehr zuhört |
-| `VOLUME_VARIANTS` | `true` | Pro Lautstärkestufe einmal verstärken/enkodieren und per Passthrough verteilen |
-| `SHARED_TRANSCODE` | `true` | MP3/AAC/FLAC einmal pro Stream nach Opus umwandeln |
-| `MAX_LATENCY_MS` | `6000` | Obergrenze für gepuffertes Audio pro Player, darüber wird auf den Live-Stand übersprungen |
-| `STREAM_WARMUP_MS` | `0` | Audio direkt nach dem Verbinden verwerfen (siehe unten, Burst) |
-| `ALLOWED_HOSTS` | leer | Kommagetrennte Hostnamen, die auf interne Adressen zeigen dürfen (z. B. `stream.breathfm.de`, wenn der Name auf dem Server intern auflöst) |
-| `ALLOW_PRIVATE_HOSTS` | `false` | SSRF-Schutz komplett abschalten (nicht empfohlen, besser `ALLOWED_HOSTS`) |
-| `RUST_LOG` | `info,songbird=warn` | Log-Level |
+| `NODE_PASSWORD` | – (required) | Password for REST and WebSocket |
+| `NODE_BIND` | `0.0.0.0:2333` | Listen address |
+| `PLAYER_UPDATE_INTERVAL_SECONDS` | `5` | Interval of `playerUpdate` messages |
+| `STATS_INTERVAL_SECONDS` | `60` | Interval of `stats` messages |
+| `TRACK_STUCK_THRESHOLD_MS` | `10000` | Silence from upstream before `TrackStuckEvent` is sent |
+| `OPUS_BITRATE` | `128000` | Bitrate when re-encoding is needed (also for the MP3→Opus conversion) |
+| `STREAM_CUSHION_MS` | `500` | Fixed lead of node-generated streams against source jitter; `0` = no buffer |
+| `OPUS_COMPLEXITY` | `7` | Opus encoder complexity 0–10; higher costs CPU, barely audible improvement above about 6 |
+| `IDLE_INGEST_TIMEOUT_SECONDS` | `15` | Close the upstream connection when nobody listens anymore |
+| `VOLUME_VARIANTS` | `true` | Amplify/encode once per volume level and distribute via passthrough |
+| `SHARED_TRANSCODE` | `true` | Convert MP3/AAC/FLAC to Opus once per stream |
+| `MAX_LATENCY_MS` | `6000` | Upper limit of buffered audio per player; beyond it playback skips to the live position |
+| `STREAM_WARMUP_MS` | `0` | Discard audio right after connecting (see Latency, burst) |
+| `ALLOWED_HOSTS` | empty | Comma-separated host names that may resolve to internal addresses (e.g. `stream.example.com` if the name resolves internally on your server) |
+| `ALLOW_PRIVATE_HOSTS` | `false` | Disable SSRF protection entirely (not recommended, prefer `ALLOWED_HOSTS`) |
+| `RUST_LOG` | `info,songbird=warn` | Log level |
 
-Im Bot (`bot.env`): Node wie einen Lavalink-Node eintragen, z. B. `LAVALINK_NODE_SERVER1_URI=http://aerolink:2333` und
-`LAVALINK_NODE_SERVER1_PASSWORD=<NODE_PASSWORD>`. Zum Vergleich kann der Node parallel zu Lavalink als zweite Node laufen.
+## Usage
 
-## Verwendung
-
-### 1. Node starten
+### 1. Run the node
 
 ```yaml
 # docker-compose.yml
@@ -88,28 +88,28 @@ services:
     image: ghcr.io/breathfm/aerolink:latest
     restart: unless-stopped
     environment:
-      NODE_PASSWORD: ${AEROLINK_PASSWORD:?setzen}   # Pflicht, kein Default
-      # ALLOWED_HOSTS: stream.example.com           # nur nötig, wenn der Stream-Host intern auflöst
+      NODE_PASSWORD: ${AEROLINK_PASSWORD:?set me}   # required, no default
+      # ALLOWED_HOSTS: stream.example.com           # only if the stream host resolves internally
     ports:
       - "2333:2333"
 ```
 
-Das Image wird bei jedem Push auf `master` von GitHub Actions gebaut und nach GHCR veröffentlicht
-(Tags: `latest`, `x.y.z` bei Releases, `sha-<commit>`). Prüfen: `curl http://localhost:2333/v4/health` liefert `200`.
+GitHub Actions builds the image on every push to `master` and publishes it to GHCR
+(tags: `latest`, `x.y.z` for releases, `sha-<commit>`). Check it with `curl http://localhost:2333/v4/health` (returns `200`).
 
-### 2. Bot verbinden
+### 2. Connect your bot
 
-aerolink spricht das Lavalink-v4-Protokoll. Jeder Lavalink-v4-Client verbindet sich wie mit einem normalen Lavalink-Server,
-du änderst nur URI und Passwort:
+aerolink speaks the Lavalink v4 protocol. Any Lavalink v4 client connects as it would to a normal Lavalink server;
+only the URI and password change:
 
-| Einstellung | Wert |
+| Setting | Value |
 |---|---|
-| Host / URI | `http://aerolink:2333` (bzw. `ws://…` je nach Client) |
-| Passwort | der Wert von `NODE_PASSWORD` |
-| Pfad | `/v4/websocket` (Standard) |
+| Host / URI | `http://aerolink:2333` (or `ws://…`, depending on the client) |
+| Password | the value of `NODE_PASSWORD` |
+| Path | `/v4/websocket` (default) |
 
-Getestet mit dem Java-[lavalink-client](https://github.com/lavalink-devs/lavalink-client). Andere v4-Clients
-(z. B. Lavalink4J, Shoukaku, Wavelink) sollten funktionieren, solange sie nur die unten genannten Funktionen nutzen. Dafür gibt es noch keine Tests.
+Tested with the Java [lavalink-client](https://github.com/lavalink-devs/lavalink-client). Other v4 clients
+(e.g. Lavalink4J, Shoukaku, Wavelink) should work as long as they only use the features listed below; there are no tests for them yet.
 
 ```java
 // lavalink-client (Java)
@@ -120,66 +120,69 @@ client.addNode(new NodeOptions.Builder()
         .build());
 ```
 
-Wiedergabe: einen Stream per `/v4/loadtracks?identifier=https://…` laden und den `encoded`-Wert dem Player geben,
-wie bei Lavalink. Reconnect, Resume und Node-Wechsel des Clients laufen unverändert.
+Playback: load a stream via `/v4/loadtracks?identifier=https://…` and give the `encoded` value to the player, just like with
+Lavalink. Reconnect, resume and node switching of the client work unchanged.
 
-### 3. Zusammen mit Lavalink betreiben
+### 3. Run alongside Lavalink
 
-aerolink muss Lavalink nicht komplett ersetzen. Du kannst beide Nodes im selben Client eintragen und die Aufgaben aufteilen:
+aerolink does not have to replace Lavalink completely. Register both nodes in the same client and split the work:
 
-- **aerolink** für Radio-/Icecast-/AzuraCast-Streams (`http(s)`): ein Upstream pro URL, Opus-Passthrough, geteilte Transcodierung.
-- **Lavalink** für alles, was aerolink nicht kann: YouTube & Co. (Plugins), Seek, Filter.
+- **aerolink** for radio / Icecast / AzuraCast streams (`http(s)`): one upstream per URL, Opus passthrough, shared transcoding.
+- **Lavalink** for everything aerolink cannot do: YouTube & co. (plugins), seek, filters.
 
-Der Client verteilt neue Player nach Last. Um Radio-Streams auf aerolink zu halten, reicht es, in deinem Bot für diese Tracks
-den Node gezielt auszuwählen (z. B. per bevorzugtem Node), statt den Client frei verteilen zu lassen. Fällt ein Node aus,
-wechselt der Client wie gewohnt auf einen anderen.
+The client distributes new players by load. To keep radio streams on aerolink, select the node explicitly for those tracks
+in your bot (e.g. via a preferred node) instead of letting the client choose freely. If a node fails, the client switches to another one as usual.
 
-### 4. Wartung
-
-```
-curl -X POST -H "Authorization: $NODE_PASSWORD" http://aerolink:2333/v4/admin/drain     # keine neuen Player mehr
-curl -X POST -H "Authorization: $NODE_PASSWORD" http://aerolink:2333/v4/admin/undrain   # wieder aufnehmen
-curl -H "Authorization: $NODE_PASSWORD" http://aerolink:2333/v4/stats                   # Last, Player, Kapazität
-```
-
-### 5. Selbst bauen
+### 4. Maintenance
 
 ```
-docker build -t aerolink .                 # Image
-docker build --target test .               # nur Unit-Tests
-cargo run --release                        # ohne Docker (cmake + C-Compiler nötig)
+curl -X POST -H "Authorization: $NODE_PASSWORD" http://aerolink:2333/v4/admin/drain     # no new players
+curl -X POST -H "Authorization: $NODE_PASSWORD" http://aerolink:2333/v4/admin/undrain   # accept players again
+curl -H "Authorization: $NODE_PASSWORD" http://aerolink:2333/v4/stats                   # load, players, capacity
 ```
 
-## Was unterstützt wird
+### 5. Build it yourself
 
-Laden (`/v4/loadtracks`) nur für `http(s)`-Streams. Player: `track`, `volume`, `paused`, `voice`, `noReplace`; Events:
-`TrackStart/End/Exception/Stuck`, `WebSocketClosed`; außerdem `info`, `stats`, `decodetrack`, Sessions inkl. Resume.
-**Nicht** unterstützt: Filter (werden ignoriert), Seek, YouTube & Co., Plugins, `POST /v4/decodetracks`.
-Die Track-Kodierung (`encoded`) ist eigenes Format und nicht mit Lavalink-Tracks austauschbar.
+```
+docker build -t aerolink .                 # image
+docker build --target test .               # unit tests only
+cargo run --release                        # without Docker (needs cmake + a C compiler)
+```
 
-## Latenz und Aussetzer (gemessen am Stream `2010s`)
+## What is supported
 
-- Die Quelle liefert Ogg-Seiten von **ca. 1 s**. Daraus folgt eine Grundlatenz von etwa 1 s, unabhängig vom Player.
-- Icecast schickt beim Verbinden einen **Burst** von etwa 1,1 s bereits gespielter Daten. Er wirkt als natürlicher Puffer;
-  mit `STREAM_WARMUP_MS=1500` wird er verworfen (ca. 1,1 s weniger Latenz, dafür kein Polster mehr).
-- Die Quelle liefert **unregelmäßig**: Zwischen den Seiten lagen in 150 s mehrfach 2–3 s, danach kam der Nachschub in Bündeln.
-  Ohne Puffer ergab die Simulation etwa 0,45 s Stille, mit 0,5 s Polster keine. Ursache war vermutlich die hohe CPU-Last des
-  AzuraCast-Servers selbst.
-- `GET /v4/diagnostics` zählt Aussetzer (Player musste auf Daten warten = hörbare Stille) und übersprungenes Audio.
-- Die Timer-Verspätung (20-ms-Takt) auf dem Testserver blieb auch während des CPU-intensiven Java-Starts unter 6 ms; der Bot-Start
-  ist damit nicht die Ursache für Stottern.
+Loading (`/v4/loadtracks`) works for `http(s)` streams only. Player: `track`, `volume`, `paused`, `voice`, `noReplace`;
+events: `TrackStart/End/Exception/Stuck`, `WebSocketClosed`; plus `info`, `stats`, `decodetrack`, sessions including resume.
+**Not** supported: filters (ignored), seek, YouTube & co., plugins, `POST /v4/decodetracks`.
+The track encoding (`encoded`) is a format of its own and is not interchangeable with Lavalink tracks.
 
-## Teststand
+## Latency and dropouts (measured on a real AzuraCast stream)
 
-Geprüft (automatisiert bzw. per Smoketest gegen den echten Stream `stream.breathfm.de`):
-- Ogg-Zerlegung, Neu-Nummerierung und CRC (Unit-Tests)
-- Ein später dazukommender Abonnent parst den geteilten Opus-Stream und liest Pakete; der Stream wird nur einmal geladen
+- The source delivers Ogg pages of **about 1 s**. This gives a base latency of about 1 s, independent of the player.
+- Icecast sends a **burst** of about 1.1 s of already played data on connect. It acts as a natural buffer; with
+  `STREAM_WARMUP_MS=1500` it is discarded (about 1.1 s less latency, but no cushion anymore).
+- The source delivers **irregularly**: in 150 s there were repeated gaps of 2–3 s between pages, followed by bursts. Without a
+  buffer the simulation showed about 0.45 s of silence, with a 0.5 s cushion none. The likely cause was high CPU load on the
+  AzuraCast server itself.
+- `GET /v4/diagnostics` counts dropouts (player had to wait for data = audible silence) and skipped audio.
+- Timer lateness (20 ms clock) on the test server stayed below 6 ms even during a CPU-heavy JVM start-up, so bot start-up is not
+  the cause of stuttering.
+
+## Test status
+
+Verified (automated or by smoke test against a real stream):
+- Ogg parsing, renumbering and CRC (unit tests)
+- A late joiner parses the shared Opus stream and reads packets; the stream is fetched only once
   (`TEST_STREAM_URL=… cargo test late_joiner -- --ignored`)
-- REST, WebSocket (`ready`, `playerUpdate`, Events), Resume, Drain, Health, Auth, SSRF-Schutz
+- REST, WebSocket (`ready`, `playerUpdate`, events), resume, drain, health, auth, SSRF protection
 
-**Noch nicht geprüft** (braucht einen echten Bot im Voice-Channel):
-- Die Voice-Verbindung zu Discord inkl. DAVE
-- Ob der Opus-Passthrough in der Praxis greift
-- Das Zusammenspiel mit dem Java-Client im Bot (Reconnect, Node-Wechsel)
-- Die Aussagen zu CPU, RAM und Klang. Es gibt keine Messwerte; vor einem Umstieg am besten einen Node parallel zu
-  Lavalink mit einigen Test-Guilds betreiben und CPU/RSS (`GET /v4/stats`, `docker stats`) vergleichen.
+**Not verified yet** (needs a real bot in a voice channel):
+- The voice connection to Discord including DAVE
+- Whether Opus passthrough takes effect in practice
+- Interplay with the Java client in the bot (reconnect, node switching)
+- The statements about CPU, RAM and sound quality. There are no measurements; before switching, run one node alongside
+  Lavalink with a few test guilds and compare CPU/RSS (`GET /v4/stats`, `docker stats`).
+
+## License
+
+[MIT](LICENSE)

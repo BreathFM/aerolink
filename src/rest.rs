@@ -439,13 +439,13 @@ async fn run_socket(state: Arc<AppState>, mut socket: WebSocket, user_id: u64, r
         tokio::spawn(async move {
             tokio::time::sleep(timeout).await;
             if session.generation.load(Ordering::SeqCst) == generation && !session.is_attached() {
-                warn!(session = %session.id, "Resume-Timeout abgelaufen, räume Sitzung auf");
+                warn!(session = %session.id, "Resume timeout expired, cleaning up session");
                 state.sessions.remove(&session.id);
                 session.destroy().await;
             }
         });
     } else {
-        info!(session = %session.id, "Client getrennt, räume Sitzung auf");
+        info!(session = %session.id, "Client disconnected, cleaning up session");
         state.sessions.remove(&session.id);
         session.destroy().await;
     }

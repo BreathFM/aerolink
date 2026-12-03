@@ -191,7 +191,7 @@ impl Pipeline {
                 );
             }
         } else if rate != self.source_rate {
-            return Err("Abtastrate hat sich geändert".into());
+            return Err("Sample rate changed".into());
         }
 
         for frame in samples.chunks_exact(channels) {
@@ -245,12 +245,12 @@ pub fn run(rx: flume::Receiver<Bytes>, settings: Settings, mut emit: impl FnMut(
     let source = MediaSourceStream::new(Box::new(ChannelReader { rx, current: Bytes::new() }), Default::default());
     let probed = symphonia::default::get_probe()
         .format(&Hint::new(), source, &FormatOptions::default(), &MetadataOptions::default())
-        .map_err(|e| format!("Format nicht erkannt: {e}"))?;
+        .map_err(|e| format!("Format not recognized: {e}"))?;
     let mut format = probed.format;
     let track = format.default_track().ok_or("kein Audio-Track")?.clone();
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
-        .map_err(|e| format!("Codec nicht unterstützt: {e}"))?;
+        .map_err(|e| format!("Codec not supported: {e}"))?;
 
     let Some(mut pipeline) = Pipeline::new(&settings, 1.0, &mut emit)? else { return Ok(()) };
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
@@ -259,7 +259,7 @@ pub fn run(rx: flume::Receiver<Bytes>, settings: Settings, mut emit: impl FnMut(
         let packet = match format.next_packet() {
             Ok(p) => p,
             Err(SymphoniaError::IoError(e)) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
-            Err(SymphoniaError::ResetRequired) => return Err("Format hat sich geändert".into()),
+            Err(SymphoniaError::ResetRequired) => return Err("Format changed".into()),
             Err(e) => return Err(format!("Lesefehler: {e}")),
         };
         if packet.track_id() != track.id {
@@ -300,7 +300,7 @@ pub fn run_opus_gain(
     let source = MediaSourceStream::new(Box::new(source), Default::default());
     let probed = symphonia::default::get_probe()
         .format(&Hint::new(), source, &FormatOptions::default(), &MetadataOptions::default())
-        .map_err(|e| format!("Format nicht erkannt: {e}"))?;
+        .map_err(|e| format!("Format not recognized: {e}"))?;
     let mut format = probed.format;
     let track_id = format.default_track().ok_or("kein Audio-Track")?.id;
 
@@ -313,7 +313,7 @@ pub fn run_opus_gain(
         let packet = match format.next_packet() {
             Ok(p) => p,
             Err(SymphoniaError::IoError(e)) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
-            Err(SymphoniaError::ResetRequired) => return Err("Format hat sich geändert".into()),
+            Err(SymphoniaError::ResetRequired) => return Err("Format changed".into()),
             Err(e) => return Err(format!("Lesefehler: {e}")),
         };
         if packet.track_id() != track_id {

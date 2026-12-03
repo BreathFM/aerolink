@@ -119,7 +119,7 @@ impl Player {
 
     pub async fn apply(self: &Arc<Self>, update: PlayerUpdate, no_replace: bool) -> Result<(), ApiError> {
         if update.filters.as_ref().is_some_and(|f| f.as_object().is_some_and(|o| !o.is_empty())) {
-            debug!(guild = self.guild_id, "Filter werden von diesem Node nicht unterstützt und ignoriert");
+            debug!(guild = self.guild_id, "Filters are not supported by this node and are ignored");
         }
 
         let mut inner = self.inner.lock().await;
@@ -317,7 +317,7 @@ impl Player {
         let sub = match self.hub.subscribe(&url, variant, true).await {
             Ok(sub) => sub,
             Err(message) => {
-                warn!(guild = self.guild_id, "Wechsel der Variante fehlgeschlagen: {message}");
+                warn!(guild = self.guild_id, "Switching variant failed: {message}");
                 return;
             }
         };
@@ -329,7 +329,7 @@ impl Player {
     }
 
     fn fail_track(&self, info: &TrackInfo, message: &str) {
-        warn!(guild = self.guild_id, "Track konnte nicht gestartet werden: {message}");
+        warn!(guild = self.guild_id, "Could not start track: {message}");
         let track = track_json(info);
         self.emit(event("TrackStartEvent", self.guild_id, json!({ "track": track.clone() })));
         self.emit(event(

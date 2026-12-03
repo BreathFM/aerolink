@@ -256,7 +256,7 @@ impl StreamSource {
         }
         if skipped > 0 {
             self.diagnostics.skipped_ms.fetch_add(skipped * 1000 / 48_000, Ordering::Relaxed);
-            warn!("Latenzgrenze erreicht: {} ms Audio übersprungen, Wiedergabe springt auf den Live-Stand", skipped * 1000 / 48_000);
+            warn!("Latency limit reached: skipped {} ms of audio, playback jumps to the live position", skipped * 1000 / 48_000);
         }
     }
 }
@@ -279,7 +279,7 @@ impl Read for StreamSource {
                     self.diagnostics.underruns.fetch_add(1, Ordering::Relaxed);
                     self.diagnostics.underrun_ms.fetch_add(waited, Ordering::Relaxed);
                     self.diagnostics.longest_underrun_ms.fetch_max(waited, Ordering::Relaxed);
-                    warn!("Player musste {waited} ms auf Audiodaten warten (hörbare Stille)");
+                    warn!("Player waited {waited} ms for audio data (audible silence)");
                 }
             }
             match received {
@@ -356,7 +356,7 @@ impl StreamHub {
                 }
             }))
             .build()
-            .expect("HTTP-Client konnte nicht erstellt werden");
+            .expect("failed to build HTTP client");
         Arc::new(Self {
             client,
             cfg,
@@ -394,7 +394,7 @@ impl StreamHub {
     pub async fn validate_url(&self, url: &str) -> Result<(), String> {
         let parsed = reqwest::Url::parse(url).map_err(|_| "Ungültige URL".to_string())?;
         if !matches!(parsed.scheme(), "http" | "https") {
-            return Err("Nur http und https werden unterstützt".into());
+            return Err("Only http and https are supported".into());
         }
         if self.cfg.allow_private_hosts {
             return Ok(());
@@ -406,7 +406,7 @@ impl StreamHub {
         let port = parsed.port_or_known_default().unwrap_or(80);
         let addrs = tokio::net::lookup_host((host, port))
             .await
-            .map_err(|e| format!("Host nicht auflösbar: {e}"))?;
+            .map_err(|e| format!("Host could not be resolved: {e}"))?;
         for addr in addrs {
             if is_blocked_ip(addr.ip()) {
                 return Err("Host zeigt auf eine interne Adresse".into());
@@ -434,7 +434,7 @@ impl StreamHub {
                 }
             };
             match tokio::time::timeout(READY_TIMEOUT, wait).await {
-                Err(_) => return Err("Zeitüberschreitung beim Verbinden mit dem Stream".into()),
+                Err(_) => return Err("Timed out connecting to the stream".into()),
                 Ok(Err(e)) => return Err(e),
                 Ok(Ok(())) => {}
             }
@@ -454,7 +454,7 @@ impl StreamHub {
                 });
             }
         }
-        Err("Stream konnte nicht abonniert werden".into())
+        Err("Could not subscribe to the stream".into())
     }
 
     fn get_or_start(self: &Arc<Self>, url: &str, variant: Variant) -> Arc<Shared> {
@@ -640,7 +640,7 @@ impl Shared {
             }
             shared.transcoder_done.store(true, Ordering::Relaxed);
         });
-        spawned.map_err(|e| format!("Thread konnte nicht gestartet werden: {e}"))?;
+        spawned.map_err(|e| format!("Could not start thread: {e}"))?;
 
         let mut empty_since: Option<Instant> = None;
         loop {
@@ -690,7 +690,7 @@ impl Shared {
             shared.transcoder_done.store(true, Ordering::Relaxed);
         });
         if let Err(e) = spawned {
-            warn!("Transcoder-Thread konnte nicht gestartet werden: {e}");
+            warn!("Transcoder-Could not start thread: {e}");
             self.transcoder_done.store(true, Ordering::Relaxed);
         }
         tx
@@ -931,7 +931,7 @@ impl OggPage {
             let payload: usize = buf[27..27 + segments].iter().map(|&b| b as usize).sum();
             let total = 27 + segments + payload;
             if total > MAX_PAGE_SIZE {
-                return Err("Ungültige Ogg-Seite".into());
+                return Err("Invalid Ogg page".into());
             }
             if buf.len() < total {
                 return Ok(None);
@@ -1152,7 +1152,7 @@ mod tests {
         assert!(first.is_some());
         // Anderes Format (Vorbis) darf nicht verschmolzen werden
         let vorbis = with_serial(page(0, 0, 0x02, b"\x01vorbis-header"), 9);
-        let out = Shared::normalize(&mut state, page_of(&vorbis)).expect("wird durchgereicht");
+        let out = Shared::normalize(&mut state, page_of(&vorbis)).expect("passed through");
         assert_eq!(out.serial, 9);
         assert!(out.is_bos());
     }
@@ -1279,7 +1279,7 @@ mod tests {
 
         let first = hub.subscribe(&url, Variant::default(), true).await.expect("erster Abonnent");
         tokio::time::sleep(Duration::from_secs(3)).await;
-        let second = hub.subscribe(&url, Variant::default(), true).await.expect("später Abonnent");
+        let second = hub.subscribe(&url, Variant::default(), true).await.expect("late subscriber");
         assert_eq!(hub.active_streams(), 1, "Stream muss geteilt werden");
 
         for (name, sub) in [("first", first), ("second", second)] {
@@ -1293,7 +1293,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap_or_else(|e| panic!("{name}: Parsen fehlgeschlagen: {e}")) else {
-                panic!("{name}: nicht geparst")
+                panic!("{name}: not parsed")
             };
             let codec = parsed.decoder.codec_params().codec;
             assert_eq!(codec, CODEC_TYPE_OPUS, "{name}: erwartet Opus");
@@ -1347,7 +1347,7 @@ mod tests {
         .await
         .unwrap()
         .expect("Parsen") else {
-            panic!("nicht geparst")
+            panic!("not parsed")
         };
 
         let (packets, last_ts) = tokio::task::spawn_blocking(move || {

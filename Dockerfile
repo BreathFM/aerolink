@@ -9,8 +9,8 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock* ./
 COPY src ./src
 
-# Registry und target/ liegen in BuildKit-Cache-Mounts: Dependencies werden
-# zwischen Builds (und zwischen den Stages builder/test) wiederverwendet.
+# The cargo registry and target/ live in BuildKit cache mounts: dependencies are
+# reused between builds (and between the builder/test stages).
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/app/target \
     cargo build --release \

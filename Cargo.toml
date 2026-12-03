@@ -3,7 +3,7 @@ license = "MIT"
 name = "aerolink"
 version = "0.1.0"
 edition = "2021"
-description = "Lavalink-v4-kompatibler Audio-Node in Rust: ein Upstream-Stream pro URL, geteilt über alle Guilds"
+description = "Lavalink-v4-compatible audio node in Rust: one upstream stream per URL, shared across all guilds"
 
 [dependencies]
 songbird = { version = "0.6", default-features = false, features = ["driver", "rustls", "tungstenite"] }

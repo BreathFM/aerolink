@@ -34,11 +34,11 @@ impl Config {
     pub fn from_env() -> Result<Self, String> {
         let password = env::var("NODE_PASSWORD").unwrap_or_default();
         if password.trim().is_empty() {
-            return Err("NODE_PASSWORD ist nicht gesetzt".into());
+            return Err("NODE_PASSWORD is not set".into());
         }
 
         Ok(Self {
-            bind: var("NODE_BIND", "0.0.0.0:2333".parse().expect("gültiger Default")),
+            bind: var("NODE_BIND", "0.0.0.0:2333".parse().expect("valid default")),
             password,
             player_update_interval: Duration::from_secs(var("PLAYER_UPDATE_INTERVAL_SECONDS", 5)),
             stats_interval: Duration::from_secs(var("STATS_INTERVAL_SECONDS", 60)),
