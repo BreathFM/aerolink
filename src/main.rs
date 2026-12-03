@@ -38,6 +38,31 @@ pub struct AppState {
     pub system: Mutex<System>,
 }
 
+const SHUTDOWN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Ctrl-C and SIGTERM. `docker stop` sends SIGTERM; as PID 1 without a handler the process would ignore it and be
+/// killed after the grace period without draining.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
@@ -78,10 +103,21 @@ async fn main() {
     let shutdown_state = state.clone();
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
+            shutdown_signal().await;
             info!("Shutting down node ...");
             shutdown_state.draining.store(true, Ordering::Relaxed);
+            // Leave the voice channels so clients notice right away and move their players to another node
+            let sessions: Vec<Arc<Session>> = shutdown_state.sessions.iter().map(|s| s.value().clone()).collect();
+            for session in sessions {
+                session.destroy().await;
+            }
             shutdown_state.hub.shutdown();
+            // Open Lavalink WebSockets would keep the graceful shutdown waiting forever
+            tokio::spawn(async {
+                tokio::time::sleep(SHUTDOWN_DEADLINE).await;
+                info!("Shutdown deadline reached, exiting");
+                std::process::exit(0);
+            });
         })
         .await;
     if let Err(e) = result {

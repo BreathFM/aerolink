@@ -234,7 +234,7 @@ async fn probe(state: &AppState, url: &str) -> Result<TrackInfo, String> {
         .timeout(Duration::from_secs(10))
         .send()
         .await
-        .map_err(|e| format!("Verbindung fehlgeschlagen: {e}"))?;
+        .map_err(|e| format!("Connection failed: {e}"))?;
     if !response.status().is_success() {
         return Err(format!("Stream responded with HTTP {}", response.status()));
     }

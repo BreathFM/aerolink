@@ -1,7 +1,7 @@
 use std::{
     num::NonZeroU64,
     sync::{
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         Arc, Weak,
     },
     time::{Duration, Instant},
@@ -74,6 +74,11 @@ pub struct Player {
     hub: Arc<StreamHub>,
     cfg: Arc<Config>,
     connected: Arc<AtomicBool>,
+    /// Set when the voice connection failed or Discord closed it. The same voice state must then be applied again
+    /// instead of being skipped as unchanged, otherwise the player stays disconnected for good.
+    voice_stale: Arc<AtomicBool>,
+    /// Incremented for every connect attempt; results of superseded attempts are ignored.
+    voice_attempt: Arc<AtomicU64>,
     inner: Mutex<Inner>,
 }
 
@@ -96,6 +101,8 @@ impl Player {
             hub,
             cfg,
             connected: Arc::new(AtomicBool::new(false)),
+            voice_stale: Arc::new(AtomicBool::new(false)),
+            voice_attempt: Arc::new(AtomicU64::new(0)),
             inner: Mutex::new(Inner { driver, track: None, volume: 100, paused: false, voice: None, channel_id: "0".into() }),
         });
         player.register_driver_events();
@@ -182,7 +189,7 @@ impl Player {
 
     fn connect_voice(self: &Arc<Self>, inner: &mut Inner, voice: VoiceState) -> Result<(), ApiError> {
         let key = (voice.token.clone(), voice.endpoint.clone(), voice.session_id.clone());
-        if inner.voice.as_ref() == Some(&key) {
+        if inner.voice.as_ref() == Some(&key) && !self.voice_stale.load(Ordering::SeqCst) {
             return Ok(());
         }
         if voice.endpoint.is_empty() || voice.token.is_empty() || voice.session_id.is_empty() {
@@ -206,19 +213,25 @@ impl Player {
 
         inner.voice = Some(key);
         inner.channel_id = channel.to_string();
+        self.voice_stale.store(false, Ordering::SeqCst);
+        let attempt = self.voice_attempt.fetch_add(1, Ordering::SeqCst) + 1;
         let connect = inner.driver.connect(info);
         let player = Arc::downgrade(self);
         tokio::spawn(async move {
             if let Err(e) = connect.await {
-                warn!("Voice connection failed: {e}");
-                if let Some(player) = player.upgrade() {
-                    player.connected.store(false, Ordering::Relaxed);
-                    player.emit(event(
-                        "WebSocketClosedEvent",
-                        player.guild_id,
-                        json!({ "code": 4000, "reason": e.to_string(), "byRemote": false }),
-                    ));
+                let Some(player) = player.upgrade() else { return };
+                // A newer voice state replaced this attempt; its failure says nothing about the current connection.
+                if player.voice_attempt.load(Ordering::SeqCst) != attempt {
+                    return;
                 }
+                warn!(guild = player.guild_id, "Voice connection failed: {e}");
+                player.voice_stale.store(true, Ordering::SeqCst);
+                player.connected.store(false, Ordering::Relaxed);
+                player.emit(event(
+                    "WebSocketClosedEvent",
+                    player.guild_id,
+                    json!({ "code": 4000, "reason": e.to_string(), "byRemote": false }),
+                ));
             }
         });
         Ok(())
@@ -228,7 +241,9 @@ impl Player {
         if let Some(active) = inner.track.take() {
             active.reason.store(reason as u8, Ordering::SeqCst);
             // We report the end event ourselves: Songbird's mixer does not run without a voice connection and would never send it.
-            if !active.ended.swap(true, Ordering::SeqCst) {
+            // Like Lavalink, destroying a player ends its track silently (no TrackEndEvent with `cleanup`).
+            let silent = reason == EndReason::Cleanup;
+            if !active.ended.swap(true, Ordering::SeqCst) && !silent {
                 self.emit(event(
                     "TrackEndEvent",
                     self.guild_id,
@@ -324,7 +339,9 @@ impl Player {
         let Some(old) = inner.track.take() else { return };
         old.ended.store(true, Ordering::SeqCst);
         let _ = old.handle.stop();
-        let active = self.launch(inner, old.info.clone(), sub, variant, target_kbps);
+        let mut active = self.launch(inner, old.info.clone(), sub, variant, target_kbps);
+        // Same track for the client: keep the position running instead of jumping back to 0
+        active.started = old.started;
         inner.track = Some(active);
     }
 
@@ -356,10 +373,10 @@ impl Player {
                 .track
                 .as_mut()
                 .map(|active| {
-                    let hit = !active.stuck_reported && active.monitor.silence() > threshold;
-                    if hit {
-                        active.stuck_reported = true;
-                    }
+                    let silent = active.monitor.silence() > threshold;
+                    let hit = !active.stuck_reported && silent;
+                    // Report again if the stream recovers and later gets stuck once more
+                    active.stuck_reported = silent;
                     hit
                 })
                 .unwrap_or(false);
@@ -385,11 +402,15 @@ impl Player {
             }
         }
 
+        let elapsed = started.map(|s| s.elapsed().as_millis() as u64).unwrap_or(0);
+        let connected = self.connected.load(Ordering::Relaxed);
+        // Songbird's mixer only runs with a voice connection; asking it without one would just wait for the timeout.
         let position = match handle {
-            Some(handle) => match tokio::time::timeout(Duration::from_millis(500), handle.get_info()).await {
+            Some(handle) if connected => match tokio::time::timeout(Duration::from_millis(200), handle.get_info()).await {
                 Ok(Ok(state)) => state.position.as_millis() as u64,
-                _ => started.map(|s| s.elapsed().as_millis() as u64).unwrap_or(0),
+                _ => elapsed,
             },
+            Some(_) => elapsed,
             None => 0,
         };
 
@@ -399,7 +420,7 @@ impl Player {
             "state": {
                 "time": unix_ms(),
                 "position": position,
-                "connected": self.connected.load(Ordering::Relaxed),
+                "connected": connected,
                 "ping": -1,
             },
         })
@@ -504,6 +525,14 @@ impl EventHandler for TrackEvents {
                 player.guild_id,
                 json!({ "track": track_json(&self.info), "reason": reason.as_str() }),
             ));
+            // The track ended on its own (stream gone or error): free the slot so the client can start a new one,
+            // also with `noReplace`, and GET no longer reports a dead track.
+            if matches!(reason, EndReason::Finished | EndReason::LoadFailed) {
+                let mut inner = player.inner.lock().await;
+                if inner.track.as_ref().is_some_and(|active| Arc::ptr_eq(&active.ended, &self.ended)) {
+                    inner.track = None;
+                }
+            }
         }
         None
     }
@@ -520,10 +549,17 @@ impl EventHandler for DriverEvents {
         match ctx {
             EventContext::DriverConnect(_) | EventContext::DriverReconnect(_) => {
                 player.connected.store(true, Ordering::Relaxed);
+                player.voice_stale.store(false, Ordering::SeqCst);
                 info!(guild = player.guild_id, "Voice connected");
             }
             EventContext::DriverDisconnect(data) => {
+                // `Requested` comes from our own connect/leave: a replaced connection must not mark the new one as
+                // disconnected, and on leave the player is going away anyway.
+                if matches!(data.reason, Some(DisconnectReason::Requested)) {
+                    return None;
+                }
                 player.connected.store(false, Ordering::Relaxed);
+                player.voice_stale.store(true, Ordering::SeqCst);
                 info!(guild = player.guild_id, reason = ?data.reason, "Voice disconnected");
                 if let Some(reason) = data.reason {
                     let (code, by_remote) = match reason {
