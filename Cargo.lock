@@ -32,7 +32,7 @@ dependencies = [
  "mimalloc",
  "opus2",
  "parking_lot 0.12.5",
- "rand 0.8.8",
+ "rand 0.10.3",
  "reqwest",
  "rubato",
  "serde",
