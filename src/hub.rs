@@ -190,6 +190,10 @@ struct Pacer {
 /// A page later than this counts as a used-up cushion (smaller delays are scheduler jitter).
 const REBUFFER_THRESHOLD: Duration = Duration::from_millis(40);
 const REBUFFER_INTERVAL: Duration = Duration::from_secs(30);
+/// Lead of a volume/bitrate variant behind an already paced base stream. Its pages arrive exactly on time, so without a
+/// lead every page is late by the time decoding and encoding take, and any CPU hiccup of the variant becomes silence for
+/// all its players. This much lead absorbs those hiccups on a busy or slow server.
+const VARIANT_CUSHION: Duration = Duration::from_millis(300);
 
 impl Pacer {
     fn new(cushion: Duration) -> Self {
@@ -218,7 +222,11 @@ impl Pacer {
             let late = now - due;
             if let Some(debt) = &self.debt {
                 // Only the part the source owes counts; the extra cushion of a rebuffer is a deliberate reserve.
-                debt.add(late);
+                // A few ms are the time the page took to make, not a stall: booked 50 times a second they would add up
+                // to a debt that never expires, and the next queue that grows would be cut for nothing.
+                if late >= REBUFFER_THRESHOLD {
+                    debt.add(late);
+                }
             }
             let may_rebuffer = !self.cushion.is_zero()
                 && late >= REBUFFER_THRESHOLD
@@ -858,14 +866,14 @@ impl Shared {
             hub.cfg.opus_bitrate
         };
         let complexity = hub.cfg.opus_complexity;
-        // A transcoded base stream is already paced with a cushion. A second cushion would only add latency and a second
-        // point where delays pile up; the variant then just keeps the 20 ms rhythm.
+        // A transcoded base stream is already paced with a cushion; behind it the variant only needs a short lead of its
+        // own for the time its own decoding and encoding take.
         let base_paced = hub
             .streams
             .lock()
             .get(&(self.url.clone(), Variant::default()))
             .is_some_and(|b| b.transcoder_emitted.load(Ordering::Relaxed));
-        let cushion = if base_paced { Duration::ZERO } else { hub.cfg.stream_cushion };
+        let cushion = if base_paced { VARIANT_CUSHION.min(hub.cfg.stream_cushion) } else { hub.cfg.stream_cushion };
         let gain = transcode::gain_for_step(variant.step);
         // The variant's pacer waits for the base stream; the base subscription pays that delay back
         let debt = base.source.debt.clone();
@@ -1603,6 +1611,27 @@ mod tests {
         }
         assert_eq!(queued.load(Ordering::Relaxed), 0);
         assert_eq!(src.diagnostics.skipped_ms.load(Ordering::Relaxed), 0, "nothing skipped");
+    }
+
+    #[test]
+    fn pages_that_are_only_a_few_ms_late_book_no_debt() {
+        let audio = |g: u64| {
+            let mut p = vec![0u8; 30];
+            p[6..14].copy_from_slice(&g.to_le_bytes());
+            Bytes::from(p)
+        };
+        let debt = Arc::new(Debt::default());
+        let mut pacer = Pacer::new(Duration::ZERO).with_debt(debt.clone());
+        // Each page arrives right on time and then takes a few ms to make, like a variant behind a paced base
+        for g in 1..=60u64 {
+            std::thread::sleep(Duration::from_millis(23));
+            pacer.wait(&audio(g * 960));
+        }
+        assert_eq!(debt.outstanding(), Duration::ZERO, "processing time is not a stall");
+
+        std::thread::sleep(Duration::from_millis(300));
+        pacer.wait(&audio(61 * 960));
+        assert!(debt.outstanding() >= Duration::from_millis(250), "a real stall is booked");
     }
 
     #[test]

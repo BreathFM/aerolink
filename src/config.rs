@@ -61,7 +61,7 @@ impl Config {
             stats_interval: Duration::from_secs(positive("STATS_INTERVAL_SECONDS", 60)?),
             track_stuck_threshold: Duration::from_millis(var("TRACK_STUCK_THRESHOLD_MS", 10_000)?),
             opus_bitrate: var("OPUS_BITRATE", 128_000)?,
-            opus_complexity: var("OPUS_COMPLEXITY", 7)?,
+            opus_complexity: var("OPUS_COMPLEXITY", 5)?,
             idle_ingest_timeout: Duration::from_secs(var("IDLE_INGEST_TIMEOUT_SECONDS", 15)?),
             allow_private_hosts: var("ALLOW_PRIVATE_HOSTS", false)?,
             shared_transcode: var("SHARED_TRANSCODE", true)?,
