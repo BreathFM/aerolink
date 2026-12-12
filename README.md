@@ -100,6 +100,7 @@ Or without Docker: `cargo run --release` (needs `cmake` and a C compiler for the
 | `TRACK_STUCK_THRESHOLD_MS` | `10000` | Silence from upstream before `TrackStuckEvent` is sent |
 | `OPUS_BITRATE` | `128000` | Bitrate when re-encoding is needed (also for the MP3→Opus conversion) |
 | `STREAM_CUSHION_MS` | `2000` | Fixed lead of node-generated streams against source jitter: stalls up to this long stay inaudible, at a constant delay of the same length; `0` = no buffer |
+| `AUDIO_PRIORITY` | `realtime` | Scheduling priority of the node's threads: `realtime` (falls back to `high`), `high` (nice −10, only helps within the same container) or `normal`. Keeps other busy programs from delaying the audio; needs `cap_add: [SYS_NICE]` in Docker, otherwise a warning is logged |
 | `OPUS_COMPLEXITY` | `5` | Opus encoder complexity 0–10; each step above costs noticeably more CPU (7 needs about a third more than 5) for a barely audible improvement; 4 needs about a quarter less than 5 |
 | `IDLE_INGEST_TIMEOUT_SECONDS` | `15` | Close the upstream connection when nobody listens anymore |
 | `VOLUME_VARIANTS` | `true` | Amplify/encode once per volume level and distribute via passthrough |
@@ -124,6 +125,8 @@ services:
     environment:
       NODE_PASSWORD: ${AEROLINK_PASSWORD:?set me}   # required, no default
       # ALLOWED_HOSTS: stream.example.com           # only if the stream host resolves internally
+    cap_add:
+      - SYS_NICE   # lets the audio threads run with real-time priority (AUDIO_PRIORITY)
     ports:
       - "2333:2333"
 ```
@@ -280,6 +283,7 @@ dependencies up to date.
 | Client gets `401` | `Authorization` header or client password does not match `NODE_PASSWORD`. |
 | New players land on another node | The node is in drain mode (`/v4/health` returns `503`); call `POST /v4/admin/undrain`. |
 | Short audible gaps | Check `GET /v4/diagnostics`. The source is probably delivering irregularly; raise `STREAM_CUSHION_MS`. |
+| Stutter while other programs keep the CPU busy | Look for `Audio threads run with realtime priority` at startup. If a warning about the audio priority shows instead, add `cap_add: [SYS_NICE]` to the container. |
 | Audio runs behind after a stall | Lower `MAX_LATENCY_MS` so playback jumps back to the live position sooner. |
 
 ## Contributing

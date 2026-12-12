@@ -76,6 +76,19 @@ If a live stream that was already playing breaks off (read error, stall, the ser
 reconnects up to three times with a backoff of 1, 2 and 4 seconds. The players stay subscribed and continue once data
 arrives again. A connection that held for a minute resets the counter.
 
+## Priority under load
+
+Every 20 ms each guild needs its next packet. When other programs keep the CPUs busy, a normal thread can wait several
+milliseconds to run after its timer fired, and those waits become audible stutter in Discord even though there is CPU
+time left overall. At startup the node therefore gives all its threads (converter, variants and Songbird's mixers, which
+send the packets) real-time priority (`AUDIO_PRIORITY=realtime`, round robin at priority 10). They then run as soon as
+they wake up, before every normal process and across containers; they only need a fraction of a core, so the other
+programs barely notice. The kernel keeps 5 % of every second for normal processes in any case.
+
+In Docker this needs `cap_add: [SYS_NICE]`. Without it the node falls back to nice −10, which is not allowed without
+the capability either, and logs a warning. A higher nice value alone would not help against other containers: the
+kernel first splits the CPU between containers and only then by nice within each.
+
 ## Latency limit
 
 If audio piles up after a stall, playback jumps to the live position (`MAX_LATENCY_MS`) instead of lagging behind permanently.

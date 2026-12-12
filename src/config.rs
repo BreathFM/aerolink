@@ -26,6 +26,8 @@ pub struct Config {
     pub max_latency: Duration,
     /// Fixed buffer for streams the node generates itself (variants, conversion): absorbs source irregularities.
     pub stream_cushion: Duration,
+    /// Scheduling priority of the node's threads, so other busy programs do not delay the audio.
+    pub audio_priority: crate::priority::AudioPriority,
 }
 
 /// Reads a variable. An unset or empty one gives the default; a value that does not parse is an error instead of
@@ -70,6 +72,12 @@ impl Config {
             stream_warmup: Duration::from_millis(var("STREAM_WARMUP_MS", 0)?),
             max_latency: Duration::from_millis(var("MAX_LATENCY_MS", 6000)?),
             stream_cushion: Duration::from_millis(var("STREAM_CUSHION_MS", 2000)?),
+            audio_priority: env::var("AUDIO_PRIORITY")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(|v| v.parse().map_err(|_| format!("AUDIO_PRIORITY must be normal, high or realtime, got {v:?}")))
+                .transpose()?
+                .unwrap_or(crate::priority::AudioPriority::Realtime),
             allowed_hosts: env::var("ALLOWED_HOSTS")
                 .unwrap_or_default()
                 .split(',')
