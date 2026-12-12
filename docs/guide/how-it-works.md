@@ -44,11 +44,16 @@ pass through to all guilds with that level.
 Levels are quantized in 0.5 dB steps (inaudible), so volumes like 50 and 51 share a variant. A volume change silently
 switches the player to the matching variant without a track-end event. Disable with `VOLUME_VARIANTS=false`.
 
-Each variant costs a decoder and an encoder thread, so a stream has at most `MAX_VARIANTS_PER_STREAM` of them. Beyond that a
-player shares the nearest existing variant and applies the small remaining difference itself.
+For a converted stream (MP3, AAC, FLAC) the converter hands its decoded audio straight to every variant, so a variant only
+encodes: no second decoding, and the sound goes through lossy encoding only once. The base stream itself is only encoded
+while a guild plays it directly; when all guilds are on variants it pauses. With four volumes on one station that is about
+40 % less CPU than decoding the base stream again for every variant. A variant of an Opus upstream still decodes it.
 
-A variant runs 300 ms behind the base stream (at most `STREAM_CUSHION_MS`). That lead absorbs the time its own decoding and
-encoding take, so a CPU hiccup on a busy server does not become silence for every guild on the variant.
+Each variant costs an encoder thread, so a stream has at most `MAX_VARIANTS_PER_STREAM` of them. Beyond that a player
+shares the nearest existing variant and applies the small remaining difference itself.
+
+A variant runs 300 ms behind the converter (at most `STREAM_CUSHION_MS`). That lead absorbs the time its encoding takes,
+so a CPU hiccup on a busy server does not become silence for every guild on the variant.
 
 A voice channel bitrate below `OPUS_BITRATE` (`#br=64` and the like) also needs a variant, even at 100 % volume. If most
 channels run at the Discord default of 64 kbps, `OPUS_BITRATE=64000` saves that second encoding: the base stream then

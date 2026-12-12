@@ -53,7 +53,9 @@ flowchart LR
   every player decoding, scaling and encoding on its own, there is **one** variant per stream and volume level: decode,
   amplify and encode once, then pass through to all guilds with that level. Levels are quantized in 0.5 dB steps (inaudible),
   so volumes like 50 and 51 share a variant. Volume changes silently switch the player to the matching variant (no track-end
-  event). Measured: −12.01 dB for an expected −12.00 dB, correlation 0.996. Can be disabled with `VOLUME_VARIANTS=false`
+  event). Measured: −12.01 dB for an expected −12.00 dB, correlation 0.996. For converted streams the variants take the
+  decoded audio straight from the converter and only encode, and the base stream pauses while no guild plays it directly
+  (four volumes on one station: about 40 % less CPU). Can be disabled with `VOLUME_VARIANTS=false`
   (Songbird then scales per player).
 - **Voice channel bitrate.** The client can pick the mount that matches the channel bitrate (smallest mount that reaches it;
   Opus on a tie) and append `#br=<kbit/s>` to the URL if the mount is above it. The node then encodes that variant only at
