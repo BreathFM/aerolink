@@ -672,6 +672,17 @@ mod tests {
         // 2 header pages and one page per 20 ms; the resampler keeps back less than one chunk
         assert!((95..=102).contains(&pages), "{pages} pages");
 
+        // songbird has to recognise the result with its own probe, or every track fails after 1 MiB of probing
+        {
+            use songbird::input::{
+                codecs::get_probe,
+                core::{formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint},
+            };
+            let mss = MediaSourceStream::new(Box::new(std::io::Cursor::new(ogg.clone())), Default::default());
+            let probed = get_probe().format(&Hint::new(), mss, &FormatOptions::default(), &MetadataOptions::default());
+            assert!(probed.is_ok(), "songbird cannot read the Ogg Opus stream");
+        }
+
         // The result feeds a volume variant: decode, -6 dB, encode again
         let mut variant_pages = 0;
         let mut loudest = 0f32;
