@@ -284,7 +284,7 @@ impl Player {
     /// Volume in the Songbird track: for variants the gain is already in the stream (1.0 allows passthrough). If the
     /// player got a nearby variant instead of its own, only the difference is applied here.
     fn songbird_volume(&self, volume: u32, wanted: Variant, served: Variant) -> f32 {
-        track_volume(self.cfg.volume_variants, volume, wanted, served)
+        track_volume(self.cfg.volume_variants, self.cfg.volume_merge_steps().max(PASSTHROUGH_TOLERANCE), volume, wanted, served)
     }
 
     /// Starts playback of a subscribed stream in the Songbird driver and attaches the track events.
@@ -335,7 +335,7 @@ impl Player {
         let (url, target_kbps) = split_stream_url(&url);
         let volume = self.inner.lock().await.volume;
         let variant = self.variant_for(volume, target_kbps);
-        let served = self.hub.resolve_variant(&url, variant);
+        let served = self.hub.resolve_variant(&url, variant, None);
         let subscribed = self.hub.subscribe(&url, served, true).await;
 
         let mut inner = self.inner.lock().await;
@@ -359,13 +359,13 @@ impl Player {
 
     /// Switches to the matching variant when the volume changes, without reporting a track end to the client.
     async fn switch_variant(self: &Arc<Self>, variant: Variant) {
-        let (url, target_kbps, ended) = {
+        let (url, target_kbps, ended, leaving) = {
             let inner = self.inner.lock().await;
             let Some(active) = inner.track.as_ref() else { return };
             let Some(uri) = active.info.uri.as_deref() else { return };
-            (split_stream_url(uri).0, active.target_kbps, active.ended.clone())
+            (split_stream_url(uri).0, active.target_kbps, active.ended.clone(), active.served)
         };
-        let served = self.hub.resolve_variant(&url, variant);
+        let served = self.hub.resolve_variant(&url, variant, Some(leaving));
         let sub = match self.hub.subscribe(&url, served, true).await {
             Ok(sub) => sub,
             Err(message) => {
@@ -624,17 +624,18 @@ impl EventHandler for DriverEvents {
     }
 }
 
-/// A volume difference to the served variant of up to this many steps (1 dB) is left alone. Applying it would take the
+/// A volume difference to the served variant of up to this many steps (1 dB, or `VOLUME_MERGE_DB` if larger) is left
+/// alone. Applying it would take the
 /// player off passthrough: Songbird would then decode and encode again for this guild alone, at full complexity and on
 /// the mixer thread it shares with up to 15 other guilds. That costs about twice a whole variant, for a step most
 /// listeners cannot hear.
 const PASSTHROUGH_TOLERANCE: i32 = 2;
 
 /// Volume in the Songbird track; 1.0 keeps the player on passthrough.
-fn track_volume(volume_variants: bool, volume: u32, wanted: Variant, served: Variant) -> f32 {
+fn track_volume(volume_variants: bool, tolerance: i32, volume: u32, wanted: Variant, served: Variant) -> f32 {
     if volume_variants && volume != 0 {
         let rest = wanted.step - served.step;
-        if rest.abs() <= PASSTHROUGH_TOLERANCE {
+        if rest.abs() <= tolerance {
             1.0
         } else {
             transcode::gain_for_step(rest)
@@ -651,11 +652,12 @@ mod tests {
     #[test]
     fn small_volume_differences_keep_passthrough() {
         let v = |step| Variant { step, kbps: 64 };
-        assert_eq!(track_volume(true, 50, v(-12), v(-12)), 1.0);
-        assert_eq!(track_volume(true, 50, v(-12), v(-10)), 1.0, "1 dB off stays on passthrough");
-        assert_eq!(track_volume(true, 50, v(-12), v(-14)), 1.0);
-        let rest = track_volume(true, 50, v(-12), v(-6));
+        assert_eq!(track_volume(true, 2, 50, v(-12), v(-12)), 1.0);
+        assert_eq!(track_volume(true, 2, 50, v(-12), v(-10)), 1.0, "1 dB off stays on passthrough");
+        assert_eq!(track_volume(true, 2, 50, v(-12), v(-14)), 1.0);
+        let rest = track_volume(true, 2, 50, v(-12), v(-6));
         assert!((rest - transcode::gain_for_step(-6)).abs() < 1e-6, "a larger difference is applied");
-        assert_eq!(track_volume(false, 50, v(0), v(0)), 0.5, "without variants Songbird applies the volume");
+        assert_eq!(track_volume(false, 2, 50, v(0), v(0)), 0.5, "without variants Songbird applies the volume");
+        assert_eq!(track_volume(true, 4, 20, v(-28), v(-24)), 1.0, "a merged volume stays on passthrough");
     }
 }

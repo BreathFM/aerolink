@@ -16,6 +16,7 @@ not parse (or an interval of `0`) stops the node at startup with an error instea
 | `IDLE_INGEST_TIMEOUT_SECONDS` | `15` | Close the upstream connection when nobody listens anymore |
 | `VOLUME_VARIANTS` | `true` | Amplify and encode once per volume level and distribute via passthrough |
 | `MAX_VARIANTS_PER_STREAM` | `16` | Volume variants per stream at most; further volumes share the nearest one |
+| `VOLUME_MERGE_DB` | `1` | A volume this close (in dB, 0–6) to a running variant shares it instead of getting its own encoding. `2` lets 20 % and 25 % share one; `0` turns sharing off |
 | `SHARED_TRANSCODE` | `true` | Convert MP3/AAC/FLAC to Opus once per stream |
 | `MAX_LATENCY_MS` | `6000` | Upper limit of buffered audio per player; beyond it playback skips to the live position |
 | `STREAM_WARMUP_MS` | `0` | Discard audio right after connecting (drops the Icecast burst) |

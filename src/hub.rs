@@ -569,27 +569,23 @@ impl StreamHub {
         failed.contains_key(url)
     }
 
-    /// The variant a player gets for `wanted`. Every variant costs a decoder and an encoder thread, so their number per
-    /// stream is limited. Beyond the limit the player shares the nearest existing variant with the same bitrate (or the
-    /// base stream) and applies the remaining gain itself.
-    pub fn resolve_variant(&self, url: &str, wanted: Variant) -> Variant {
-        if wanted.is_base() {
-            return wanted;
-        }
+    /// The variant a player gets for `wanted`.
+    ///
+    /// A running variant (or the base stream) with the same bitrate within `VOLUME_MERGE_DB` is shared: one encoding
+    /// for all those guilds instead of one per volume. `avoid` is the variant a player is leaving because its volume
+    /// changed; it is never picked again, so the change is always audible.
+    ///
+    /// Every variant costs an encoder thread, so their number per stream is limited. Beyond the limit the player shares
+    /// the nearest existing variant with the same bitrate (or the base stream) and applies the remaining gain itself.
+    pub fn resolve_variant(&self, url: &str, wanted: Variant, avoid: Option<Variant>) -> Variant {
         let streams = self.streams.lock();
         let running: Vec<Variant> = streams
             .iter()
-            .filter(|((u, v), shared)| u == url && !v.is_base() && !shared.state.lock().closed)
+            .filter(|((u, _), shared)| u == url && !shared.state.lock().closed)
             .map(|((_, v), _)| *v)
             .collect();
-        if running.contains(&wanted) || running.len() < self.cfg.max_variants_per_stream {
-            return wanted;
-        }
-        running
-            .into_iter()
-            .filter(|v| v.kbps == wanted.kbps)
-            .min_by_key(|v| (v.step - wanted.step).abs())
-            .unwrap_or_default()
+        drop(streams);
+        pick_variant(&running, wanted, avoid, self.cfg.volume_merge_steps(), self.cfg.max_variants_per_stream)
     }
 
     pub fn variant_streams(&self) -> usize {
@@ -730,6 +726,29 @@ impl StreamHub {
 
         shared
     }
+}
+
+/// See [`StreamHub::resolve_variant`]; `running` includes the base stream if it runs.
+fn pick_variant(running: &[Variant], wanted: Variant, avoid: Option<Variant>, merge_steps: i32, max_variants: usize) -> Variant {
+    if running.contains(&wanted) {
+        return wanted;
+    }
+    let near = running
+        .iter()
+        .filter(|v| v.kbps == wanted.kbps && Some(**v) != avoid && (v.step - wanted.step).abs() <= merge_steps)
+        .min_by_key(|v| (v.step - wanted.step).abs());
+    if let Some(near) = near {
+        return *near;
+    }
+    if wanted.is_base() || running.iter().filter(|v| !v.is_base()).count() < max_variants {
+        return wanted;
+    }
+    running
+        .iter()
+        .filter(|v| !v.is_base() && v.kbps == wanted.kbps)
+        .min_by_key(|v| (v.step - wanted.step).abs())
+        .copied()
+        .unwrap_or_default()
 }
 
 impl Shared {
@@ -1668,6 +1687,29 @@ mod tests {
     }
 
     #[test]
+    fn close_volumes_share_a_running_variant() {
+        let v = |step| Variant { step, kbps: 64 };
+        let pct = |p| v(transcode::gain_step(p));
+        // 25 % runs; 20 % is 2 dB quieter and shares it with a 2 dB tolerance, not with 1 dB
+        let running = [Variant::default(), pct(25)];
+        assert_eq!(pick_variant(&running, pct(20), None, 4, 16), pct(25));
+        assert_eq!(pick_variant(&running, pct(20), None, 2, 16), pct(20));
+        // The nearest one wins, an exact match always
+        let running = [pct(25), pct(18)];
+        assert_eq!(pick_variant(&running, pct(19), None, 4, 16), pct(18));
+        assert_eq!(pick_variant(&running, pct(25), None, 4, 16), pct(25));
+        // Only the same bitrate is shared
+        assert_eq!(pick_variant(&[Variant { step: -24, kbps: 96 }], pct(20), None, 4, 16), pct(20));
+        // A guild turning 25 % down to 20 % leaves its variant, or it would hear no change
+        assert_eq!(pick_variant(&[pct(25)], pct(20), Some(pct(25)), 4, 16), pct(20));
+        // 95 % at full bitrate joins the base stream
+        let base_like = Variant { step: transcode::gain_step(95), kbps: 0 };
+        assert_eq!(pick_variant(&[Variant::default()], base_like, None, 2, 16), Variant::default());
+        // At the limit the nearest variant is shared, whatever the distance
+        assert_eq!(pick_variant(&[pct(100 / 2)], pct(10), None, 2, 1), pct(50));
+    }
+
+    #[test]
     fn pages_that_are_only_a_few_ms_late_book_no_debt() {
         let audio = |g: u64| {
             let mut p = vec![0u8; 30];
@@ -1779,6 +1821,7 @@ mod tests {
             shared_transcode: true,
             volume_variants: true,
             max_variants_per_stream: 8,
+            volume_merge_db: 1.0,
             stream_warmup: Duration::ZERO,
             max_latency: Duration::from_secs(6),
             stream_cushion: Duration::ZERO,
@@ -1844,6 +1887,7 @@ mod tests {
             shared_transcode: true,
             volume_variants: true,
             max_variants_per_stream: 8,
+            volume_merge_db: 1.0,
             stream_warmup: Duration::ZERO,
             max_latency: Duration::from_secs(6),
             stream_cushion: Duration::from_secs(2),
@@ -1931,6 +1975,7 @@ mod tests {
             shared_transcode: true,
             volume_variants: true,
             max_variants_per_stream: 8,
+            volume_merge_db: 1.0,
             stream_warmup: Duration::ZERO,
             max_latency: Duration::from_secs(6),
             stream_cushion: Duration::ZERO,
@@ -1990,6 +2035,7 @@ mod tests {
             shared_transcode: true,
             volume_variants: true,
             max_variants_per_stream: 8,
+            volume_merge_db: 1.0,
             stream_warmup: Duration::ZERO,
             max_latency: Duration::from_secs(6),
             stream_cushion: Duration::ZERO,
