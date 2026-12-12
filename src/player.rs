@@ -284,15 +284,7 @@ impl Player {
     /// Volume in the Songbird track: for variants the gain is already in the stream (1.0 allows passthrough). If the
     /// player got a nearby variant instead of its own, only the difference is applied here.
     fn songbird_volume(&self, volume: u32, wanted: Variant, served: Variant) -> f32 {
-        if self.cfg.volume_variants && volume != 0 {
-            if wanted.step == served.step {
-                1.0
-            } else {
-                transcode::gain_for_step(wanted.step - served.step)
-            }
-        } else {
-            volume as f32 / 100.0
-        }
+        track_volume(self.cfg.volume_variants, volume, wanted, served)
     }
 
     /// Starts playback of a subscribed stream in the Songbird driver and attaches the track events.
@@ -306,7 +298,11 @@ impl Player {
     ) -> Active {
         let Subscription { source, monitor } = sub;
         let input = Input::Live(LiveInput::Raw(AudioStream { input: Box::new(source) }), None);
-        let mut track = Track::new(input).volume(self.songbird_volume(inner.volume, variant, served));
+        let volume = self.songbird_volume(inner.volume, variant, served);
+        if volume != 1.0 {
+            info!(guild = self.guild_id, volume = inner.volume, "Volume applied by the player: no passthrough, Songbird encodes this guild on its own");
+        }
+        let mut track = Track::new(input).volume(volume);
         if inner.paused {
             track = track.pause();
         }
@@ -625,5 +621,41 @@ impl EventHandler for DriverEvents {
             _ => {}
         }
         None
+    }
+}
+
+/// A volume difference to the served variant of up to this many steps (1 dB) is left alone. Applying it would take the
+/// player off passthrough: Songbird would then decode and encode again for this guild alone, at full complexity and on
+/// the mixer thread it shares with up to 15 other guilds. That costs about twice a whole variant, for a step most
+/// listeners cannot hear.
+const PASSTHROUGH_TOLERANCE: i32 = 2;
+
+/// Volume in the Songbird track; 1.0 keeps the player on passthrough.
+fn track_volume(volume_variants: bool, volume: u32, wanted: Variant, served: Variant) -> f32 {
+    if volume_variants && volume != 0 {
+        let rest = wanted.step - served.step;
+        if rest.abs() <= PASSTHROUGH_TOLERANCE {
+            1.0
+        } else {
+            transcode::gain_for_step(rest)
+        }
+    } else {
+        volume as f32 / 100.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_volume_differences_keep_passthrough() {
+        let v = |step| Variant { step, kbps: 64 };
+        assert_eq!(track_volume(true, 50, v(-12), v(-12)), 1.0);
+        assert_eq!(track_volume(true, 50, v(-12), v(-10)), 1.0, "1 dB off stays on passthrough");
+        assert_eq!(track_volume(true, 50, v(-12), v(-14)), 1.0);
+        let rest = track_volume(true, 50, v(-12), v(-6));
+        assert!((rest - transcode::gain_for_step(-6)).abs() < 1e-6, "a larger difference is applied");
+        assert_eq!(track_volume(false, 50, v(0), v(0)), 0.5, "without variants Songbird applies the volume");
     }
 }
