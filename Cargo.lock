@@ -29,6 +29,7 @@ dependencies = [
  "dashmap",
  "flume",
  "futures-util",
+ "libc",
  "mimalloc",
  "opus2",
  "parking_lot 0.13.0",

@@ -4,6 +4,7 @@
 mod config;
 mod hub;
 mod player;
+mod priority;
 mod protocol;
 mod rest;
 mod session;
@@ -22,7 +23,7 @@ use dashmap::DashMap;
 use parking_lot::Mutex;
 use songbird::driver::Scheduler;
 use sysinfo::{Pid, ProcessesToUpdate, System};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::{config::Config, hub::StreamHub, session::Session};
 
@@ -90,8 +91,7 @@ fn healthcheck() -> ! {
     std::process::exit(if healthy { 0 } else { 1 });
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     if std::env::args().nth(1).as_deref() == Some("healthcheck") {
         healthcheck();
     }
@@ -111,6 +111,20 @@ async fn main() {
         }
     };
 
+    // Before any other thread exists, so all of them inherit it
+    match priority::apply(cfg.audio_priority) {
+        Ok(priority::AudioPriority::Normal) => {}
+        Ok(reached) => info!("Audio threads run with {reached} priority"),
+        Err(e) => warn!(
+            "Audio priority: {e}. Other busy programs can delay the audio; in Docker add `cap_add: [SYS_NICE]`"
+        ),
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("failed to start the runtime");
+    runtime.block_on(serve(cfg));
+}
+
+async fn serve(cfg: Arc<Config>) {
     let state = Arc::new(AppState {
         hub: StreamHub::new(cfg.clone()),
         cfg: cfg.clone(),

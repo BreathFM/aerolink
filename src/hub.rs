@@ -1782,6 +1782,7 @@ mod tests {
             stream_warmup: Duration::ZERO,
             max_latency: Duration::from_secs(6),
             stream_cushion: Duration::ZERO,
+            audio_priority: crate::priority::AudioPriority::Normal,
         });
         let hub = StreamHub::new(cfg);
 
@@ -1847,6 +1848,7 @@ mod tests {
             stream_warmup: Duration::ZERO,
             max_latency: Duration::from_secs(6),
             stream_cushion: Duration::from_secs(2),
+            audio_priority: crate::priority::AudioPriority::Normal,
         });
         let hub = StreamHub::new(cfg);
         let variants = [Variant { step: 0, kbps: 64 }, Variant { step: -12, kbps: 64 }, Variant { step: -24, kbps: 64 }];
@@ -1934,6 +1936,7 @@ mod tests {
             stream_warmup: Duration::ZERO,
             max_latency: Duration::from_secs(6),
             stream_cushion: Duration::ZERO,
+            audio_priority: crate::priority::AudioPriority::Normal,
         });
         let hub = StreamHub::new(cfg);
         let sub = hub.subscribe(&url, Variant::default(), true).await.expect("Abonnent");
@@ -1993,6 +1996,7 @@ mod tests {
             stream_warmup: Duration::ZERO,
             max_latency: Duration::from_secs(6),
             stream_cushion: Duration::ZERO,
+            audio_priority: crate::priority::AudioPriority::Normal,
         });
         let hub = StreamHub::new(cfg);
         let step: i32 = std::env::var("TEST_STEP").ok().and_then(|v| v.parse().ok()).unwrap_or(0);

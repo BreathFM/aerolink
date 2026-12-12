@@ -12,6 +12,7 @@ not parse (or an interval of `0`) stops the node at startup with an error instea
 | `TRACK_STUCK_THRESHOLD_MS` | `10000` | Silence from upstream before `TrackStuckEvent` is sent |
 | `OPUS_BITRATE` | `128000` | Bitrate when re-encoding is needed (also for the MP3→Opus conversion) |
 | `STREAM_CUSHION_MS` | `2000` | Fixed lead of node-generated streams against source jitter: stalls up to this long stay inaudible, at a constant delay of the same length; `0` = no buffer |
+| `AUDIO_PRIORITY` | `realtime` | Scheduling priority of the node's threads: `realtime` (falls back to `high`), `high` (nice −10, only helps within the same container) or `normal`. Keeps other busy programs from delaying the audio; needs `cap_add: [SYS_NICE]` in Docker, otherwise a warning is logged |
 | `OPUS_COMPLEXITY` | `5` | Opus encoder complexity 0–10; each step above costs noticeably more CPU (7 needs about a third more than 5) for a barely audible improvement; 4 needs about a quarter less than 5 |
 | `IDLE_INGEST_TIMEOUT_SECONDS` | `15` | Close the upstream connection when nobody listens anymore |
 | `VOLUME_VARIANTS` | `true` | Amplify and encode once per volume level and distribute via passthrough |
