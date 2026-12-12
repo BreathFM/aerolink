@@ -65,7 +65,8 @@ flowchart LR
   pauses once for the buffer's length to refill it (at most every 30 s), instead of running without protection from then
   on. `0` disables the buffer.
 - **Latency limit per player.** If audio piles up after a stall, playback jumps to the live position (`MAX_LATENCY_MS`)
-  instead of lagging behind permanently.
+  instead of lagging behind permanently. Converted streams also stay live across upstream stalls: the delay a stall
+  adds is dropped again as soon as the source sends the missing audio, right after the dropout.
 - **Capacity in the stats.** `stats.cpu.cores` and `memory.reservable` are the container (cgroup) limits. A client can
   distribute new players accordingly, e.g. `weight = sqrt(cores × RAM in GiB)`: a node with 3 cores / 4 GB gets about 2.4× as
   many players as one with 1 core / 2 GB. If a node fails, the others take over everything.
@@ -96,7 +97,7 @@ Or without Docker: `cargo run --release` (needs `cmake` and a C compiler for the
 | `STATS_INTERVAL_SECONDS` | `60` | Interval of `stats` messages |
 | `TRACK_STUCK_THRESHOLD_MS` | `10000` | Silence from upstream before `TrackStuckEvent` is sent |
 | `OPUS_BITRATE` | `128000` | Bitrate when re-encoding is needed (also for the MP3→Opus conversion) |
-| `STREAM_CUSHION_MS` | `500` | Fixed lead of node-generated streams against source jitter; `0` = no buffer |
+| `STREAM_CUSHION_MS` | `2000` | Fixed lead of node-generated streams against source jitter: stalls up to this long stay inaudible, at a constant delay of the same length; `0` = no buffer |
 | `OPUS_COMPLEXITY` | `7` | Opus encoder complexity 0–10; higher costs CPU, barely audible improvement above about 6 |
 | `IDLE_INGEST_TIMEOUT_SECONDS` | `15` | Close the upstream connection when nobody listens anymore |
 | `VOLUME_VARIANTS` | `true` | Amplify/encode once per volume level and distribute via passthrough |

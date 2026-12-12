@@ -69,7 +69,7 @@ impl Config {
             max_variants_per_stream: var("MAX_VARIANTS_PER_STREAM", 8)?,
             stream_warmup: Duration::from_millis(var("STREAM_WARMUP_MS", 0)?),
             max_latency: Duration::from_millis(var("MAX_LATENCY_MS", 6000)?),
-            stream_cushion: Duration::from_millis(var("STREAM_CUSHION_MS", 500)?),
+            stream_cushion: Duration::from_millis(var("STREAM_CUSHION_MS", 2000)?),
             allowed_hosts: env::var("ALLOWED_HOSTS")
                 .unwrap_or_default()
                 .split(',')

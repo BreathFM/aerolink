@@ -66,6 +66,17 @@ arrives again. A connection that held for a minute resets the counter.
 
 If audio piles up after a stall, playback jumps to the live position (`MAX_LATENCY_MS`) instead of lagging behind permanently.
 
+Converted streams (MP3/AAC/FLAC) need a second guard. The converter emits audio in real time and, when the source is
+late, shifts its schedule instead of dropping anything. Most sources send the missing audio right afterwards in one
+burst, which then waits in front of the converter, out of reach of the per-player limit. Without a correction every
+stall would add its length for good, and after hours the bot would run minutes behind. The converter therefore remembers
+how much delay it added and drops exactly that much once the backlog arrives, right after the dropout, so the jump falls
+into a gap that is audible anyway. Playback speed never changes. Backlog beyond `MAX_LATENCY_MS` is dropped as well.
+
+The same applies to players and volume variants: whenever one had to wait for a late source, it drops that much of the
+burst that follows and keeps its cushion. The distance to the live position therefore stays constant over any running
+time: about `STREAM_CUSHION_MS` for converted streams, the server's burst on connect for Opus passthrough.
+
 ## Capacity
 
 `stats.cpu.cores` and `memory.reservable` are the container (cgroup) limits. A client can distribute players accordingly,

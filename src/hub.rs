@@ -30,6 +30,10 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_PLAUSIBLE_PAGE_SAMPLES: u64 = 30 * 48_000;
 /// Waiting at least this long counts as a dropout.
 const UNDERRUN_THRESHOLD_MS: u64 = 30;
+/// Queued audio beyond the cushion (samples) before debt is paid back; less is normal unevenness of the source.
+const LAG_TOLERANCE: u64 = 750 * 48;
+/// When paying back debt, stop this close to the cushion (samples).
+const LAG_TARGET: u64 = 250 * 48;
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Reconnects in a row before the stream is given up (backoff 1, 2, 4 s).
@@ -70,6 +74,46 @@ fn sub_saturating(counter: &AtomicU64, amount: u64) {
         Ordering::Relaxed,
     ) {
         current = actual;
+    }
+}
+
+/// Delay that waiting for a late source added to a reader's schedule.
+///
+/// After a stall most sources send the missing audio in one burst. A reader that waited for it (a pacer that shifted
+/// its schedule, a player whose queue ran dry) would then carry the stall's length along as extra delay for good, and
+/// every further stall adds to it. Whoever reads the burst drops exactly this much of it instead, right after the gap,
+/// so the jump falls into the dropout that was audible anyway and playback stays at its usual distance to live.
+/// A debt that no burst pays soon is forgotten: the source then simply went on from the live position.
+#[derive(Default)]
+pub struct Debt(Mutex<Option<(Duration, Instant)>>);
+
+/// How long after a stall its burst may still arrive (the reconnect backoff alone takes up to 7 s).
+const DEBT_TTL: Duration = Duration::from_secs(30);
+/// Debt below this is left alone: a cut for a few ms of jitter would be audible, the delay is not.
+pub const MIN_DEBT: Duration = Duration::from_millis(250);
+
+impl Debt {
+    pub fn add(&self, delay: Duration) {
+        let mut debt = self.0.lock();
+        let total = debt.map_or(Duration::ZERO, |(total, _)| total) + delay;
+        *debt = Some((total, Instant::now()));
+    }
+
+    pub fn outstanding(&self) -> Duration {
+        let mut debt = self.0.lock();
+        match *debt {
+            Some((total, at)) if at.elapsed() < DEBT_TTL => total,
+            _ => {
+                *debt = None;
+                Duration::ZERO
+            }
+        }
+    }
+
+    pub fn pay(&self, amount: Duration) {
+        if let Some((total, _)) = self.0.lock().as_mut() {
+            *total = total.saturating_sub(amount);
+        }
     }
 }
 
@@ -139,6 +183,8 @@ struct Pacer {
     offset: Duration,
     last_rebuffer: Option<Instant>,
     rebuffers: u64,
+    /// Where the pacer books the delay it adds by shifting its schedule; whoever reads its input pays it back.
+    debt: Option<Arc<Debt>>,
 }
 
 /// A page later than this counts as a used-up cushion (smaller delays are scheduler jitter).
@@ -147,7 +193,12 @@ const REBUFFER_INTERVAL: Duration = Duration::from_secs(30);
 
 impl Pacer {
     fn new(cushion: Duration) -> Self {
-        Self { cushion, anchor: None, offset: Duration::ZERO, last_rebuffer: None, rebuffers: 0 }
+        Self { cushion, anchor: None, offset: Duration::ZERO, last_rebuffer: None, rebuffers: 0, debt: None }
+    }
+
+    fn with_debt(mut self, debt: Arc<Debt>) -> Self {
+        self.debt = Some(debt);
+        self
     }
 
     /// Blocks until the page is due. Headers (granule 0) go out immediately.
@@ -165,6 +216,10 @@ impl Pacer {
             std::thread::sleep(due - now);
         } else if due < now {
             let late = now - due;
+            if let Some(debt) = &self.debt {
+                // Only the part the source owes counts; the extra cushion of a rebuffer is a deliberate reserve.
+                debt.add(late);
+            }
             let may_rebuffer = !self.cushion.is_zero()
                 && late >= REBUFFER_THRESHOLD
                 && self.last_rebuffer.is_none_or(|at| at.elapsed() >= REBUFFER_INTERVAL);
@@ -272,6 +327,10 @@ pub struct StreamSource {
     count_underruns: bool,
     /// Whether audio has arrived yet. Waiting for the first audio page after joining is startup, not a dropout.
     playing: bool,
+    /// Delay this reader picked up waiting for a late source; paid back from the burst that follows.
+    pub debt: Arc<Debt>,
+    /// Audio (in samples) that is normal to have queued and is kept when paying back debt.
+    cushion: u64,
 }
 
 impl StreamSource {
@@ -282,6 +341,31 @@ impl StreamSource {
             return;
         }
         let mut skipped = 0u64;
+        // The burst after a stall: drop as much as the stall delayed this reader, keeping the cushion
+        let debt = self.debt.outstanding();
+        if debt >= MIN_DEBT && self.queued.load(Ordering::Relaxed) > self.cushion + LAG_TOLERANCE {
+            let mut owed = debt.as_micros() as u64 * 48 / 1000;
+            while owed > 0 && self.queued.load(Ordering::Relaxed) > self.cushion + LAG_TARGET {
+                match self.rx.try_recv() {
+                    Ok(chunk) if chunk.samples > 0 => {
+                        sub_saturating(&self.queued, chunk.samples);
+                        owed = owed.saturating_sub(chunk.samples);
+                        skipped += chunk.samples;
+                    }
+                    Ok(chunk) => {
+                        self.current = chunk.data;
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            self.debt.pay(Duration::from_micros(skipped * 1000 / 48));
+            if skipped > 0 {
+                self.diagnostics.skipped_ms.fetch_add(skipped / 48, Ordering::Relaxed);
+                info!("Dropped {} ms of audio a stall had delayed, back at the usual distance to live", skipped / 48);
+                return;
+            }
+        }
         while self.queued.load(Ordering::Relaxed) > self.max_queued {
             match self.rx.try_recv() {
                 Ok(chunk) if chunk.samples > 0 => {
@@ -318,6 +402,7 @@ impl Read for StreamSource {
             if let Some(since) = waiting_since {
                 let waited = since.elapsed().as_millis() as u64;
                 if self.count_underruns && self.playing && waited >= UNDERRUN_THRESHOLD_MS && received.is_ok() {
+                    self.debt.add(Duration::from_millis(waited));
                     self.diagnostics.underruns.fetch_add(1, Ordering::Relaxed);
                     self.diagnostics.underrun_ms.fetch_add(waited, Ordering::Relaxed);
                     self.diagnostics.longest_underrun_ms.fetch_max(waited, Ordering::Relaxed);
@@ -534,6 +619,8 @@ impl StreamHub {
                         diagnostics: self.diagnostics.clone(),
                         count_underruns: player,
                         playing: false,
+                        debt: Arc::new(Debt::default()),
+                        cushion: self.cfg.stream_cushion.as_millis() as u64 * 48,
                     },
                     monitor: Monitor { last_data_ms: shared.last_data_ms.clone(), epoch: shared.epoch },
                 });
@@ -630,7 +717,7 @@ impl Shared {
     /// Reads the upstream and distributes it. A live stream that breaks off after it was running is reconnected a few
     /// times with backoff, keeping all subscribers: otherwise every guild on this station would lose its track at once.
     async fn run(self: &Arc<Self>, hub: &Arc<StreamHub>) -> Result<(), String> {
-        let mut transcoder_tx: Option<flume::Sender<Bytes>> = None;
+        let mut transcoder_tx: Option<flume::Sender<transcode::Feed>> = None;
         let mut failures = 0u32;
         loop {
             let connected_at = Instant::now();
@@ -656,7 +743,7 @@ impl Shared {
     }
 
     /// One connection to the upstream. `Dropped` means the connection broke and may be retried.
-    async fn ingest(self: &Arc<Self>, hub: &Arc<StreamHub>, transcoder_tx: &mut Option<flume::Sender<Bytes>>) -> Result<Ingest, String> {
+    async fn ingest(self: &Arc<Self>, hub: &Arc<StreamHub>, transcoder_tx: &mut Option<flume::Sender<transcode::Feed>>) -> Result<Ingest, String> {
         // Without a deadline a server that accepts the connection but never answers would block this URL for good:
         // the stream stays registered and every new subscriber runs into its ready timeout.
         let request = hub.client.get(&self.url).header("Icy-MetaData", "0").send();
@@ -719,7 +806,7 @@ impl Shared {
 
             match transcoder_tx.as_ref() {
                 Some(tx) => {
-                    if tx.send_async(chunk).await.is_err() {
+                    if tx.send_async((chunk, Instant::now())).await.is_err() {
                         return Err("Conversion ended".into());
                     }
                 }
@@ -768,8 +855,10 @@ impl Shared {
             .is_some_and(|b| b.transcoder_emitted.load(Ordering::Relaxed));
         let cushion = if base_paced { Duration::ZERO } else { hub.cfg.stream_cushion };
         let gain = transcode::gain_for_step(variant.step);
+        // The variant's pacer waits for the base stream; the base subscription pays that delay back
+        let debt = base.source.debt.clone();
         let spawned = std::thread::Builder::new().name("variant".into()).spawn(move || {
-            let mut pacer = Pacer::new(cushion);
+            let mut pacer = Pacer::new(cushion).with_debt(debt);
             let result = catch_panic(|| {
                 transcode::run_opus_gain(base.source, transcode::Settings { bitrate, complexity }, gain, |page| {
                     pacer.wait(&page);
@@ -800,22 +889,33 @@ impl Shared {
     }
 
     /// Starts the transcoder thread and returns the channel the ingest uses to hand it the raw data.
-    fn start_transcoder(self: &Arc<Self>, hub: &Arc<StreamHub>) -> flume::Sender<Bytes> {
+    fn start_transcoder(self: &Arc<Self>, hub: &Arc<StreamHub>) -> flume::Sender<transcode::Feed> {
         {
             let mut state = self.state.lock();
             state.mode = Mode::Ogg;
             state.collecting_headers = true;
         }
 
-        let (tx, rx) = flume::bounded::<Bytes>(256);
+        // Roomy, so the catch-up below sees a backlog here before it backs up into the TCP buffers, where it can't be measured
+        let (tx, rx) = flume::bounded::<transcode::Feed>(1024);
         let shared = self.clone();
         let hub = hub.clone();
         let (bitrate, complexity) = (hub.cfg.opus_bitrate, hub.cfg.opus_complexity);
         let cushion = hub.cfg.stream_cushion;
+        // Steady state the audio waits about the cushion (plus one upstream chunk) before it goes out
+        let debt = Arc::new(Debt::default());
+        let catch_up = (!hub.cfg.max_latency.is_zero()).then(|| {
+            transcode::CatchUp::new(
+                hub.cfg.max_latency.max(cushion + Duration::from_secs(2)),
+                cushion,
+                debt.clone(),
+                hub.diagnostics.clone(),
+            )
+        });
         let spawned = std::thread::Builder::new().name("transcode".into()).spawn(move || {
-            let mut pacer = Pacer::new(cushion);
+            let mut pacer = Pacer::new(cushion).with_debt(debt);
             let result = catch_panic(|| {
-                transcode::run(rx, transcode::Settings { bitrate, complexity }, |page| {
+                transcode::run(rx, transcode::Settings { bitrate, complexity }, catch_up, |page| {
                     pacer.wait(&page);
                     shared.push_synth(page)
                 })
@@ -1404,6 +1504,8 @@ mod tests {
             diagnostics: Arc::new(Diagnostics::default()),
             count_underruns: true,
             playing: true,
+            debt: Arc::default(),
+            cushion: 0,
         };
 
         let mut buf = [0u8; 16];
@@ -1412,6 +1514,53 @@ mod tests {
         // 5 s are queued, 2 s are allowed: the 3 oldest pages are dropped
         let n = src.read(&mut buf).unwrap();
         assert_eq!(&buf[..n], &[3, 3, 3, 3]);
+    }
+
+    #[test]
+    fn burst_after_a_stall_pays_back_the_debt_and_keeps_the_cushion() {
+        let (tx, rx) = flume::bounded(64);
+        let queued = Arc::new(AtomicU64::new(0));
+        let mut sub = Sub { tx, queued: queued.clone(), joined: true };
+        let mut src = StreamSource {
+            rx,
+            queued,
+            max_queued: 6 * 48_000,
+            current: Bytes::new(),
+            diagnostics: Arc::new(Diagnostics::default()),
+            count_underruns: true,
+            playing: true,
+            debt: Arc::default(),
+            cushion: 48_000, // 1 s
+        };
+        let page = |i: u8| Bytes::from(vec![i; 4]);
+        let mut buf = [0u8; 16];
+
+        // Normal queue above the cushion, but no stall: nothing is dropped
+        for i in 0..10 {
+            assert!(sub.push(page(i), 9_600)); // 200 ms each
+        }
+        assert_eq!(src.read(&mut buf).unwrap(), 4);
+        assert_eq!(buf[0], 0);
+
+        // A stall delayed the reader by 1 s; the burst left 1.8 s + 1 s queued: exactly 1 s is dropped
+        src.debt.add(Duration::from_secs(1));
+        for i in 10..15 {
+            assert!(sub.push(page(i), 9_600));
+        }
+        src.current.clear();
+        assert_eq!(src.read(&mut buf).unwrap(), 4);
+        assert_eq!(buf[0], 6, "pages 1-5 (1 s) dropped");
+        assert_eq!(src.diagnostics.skipped_ms.load(Ordering::Relaxed), 1_000);
+        assert_eq!(src.debt.outstanding(), Duration::ZERO);
+    }
+
+    #[test]
+    fn small_or_stale_debt_is_left_alone() {
+        let debt = Debt::default();
+        debt.add(Duration::from_millis(100));
+        assert!(debt.outstanding() < MIN_DEBT);
+        *debt.0.lock() = Some((Duration::from_secs(5), Instant::now() - DEBT_TTL));
+        assert_eq!(debt.outstanding(), Duration::ZERO, "no burst came: the source went on from live");
     }
 
     #[test]
@@ -1432,6 +1581,8 @@ mod tests {
             diagnostics: Arc::new(Diagnostics::default()),
             count_underruns: true,
             playing: true,
+            debt: Arc::default(),
+            cushion: 0,
         };
         let mut buf = [0u8; 8];
         for _ in 0..1000 {

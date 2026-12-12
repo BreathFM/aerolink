@@ -7,11 +7,13 @@
 
 use std::{
     io::{self, Read, Seek, SeekFrom},
-    time::Duration,
+    sync::{atomic::Ordering, Arc},
+    time::{Duration, Instant},
 };
 
 use bytes::{Buf, Bytes};
-use tracing::debug;
+use parking_lot::Mutex;
+use tracing::{debug, warn};
 use opus2::{Application, Bitrate, Channels, Encoder};
 use rubato::{FftFixedInOut, Resampler};
 use symphonia::core::{
@@ -34,17 +36,26 @@ const READ_TIMEOUT: Duration = Duration::from_secs(20);
 /// connection problems; a long run means the data is not what the decoder expects.
 const MAX_CONSECUTIVE_ERRORS: u32 = 250;
 
+/// A chunk of upstream data with the time it arrived at the node.
+pub type Feed = (Bytes, Instant);
+
 /// Blocking reader over the data chunks delivered by the ingest.
 struct ChannelReader {
-    rx: flume::Receiver<Bytes>,
+    rx: flume::Receiver<Feed>,
     current: Bytes,
+    /// Arrival time of the chunk being read. The decoder reads at most one chunk ahead, so this is close to the
+    /// arrival time of the audio being decoded.
+    arrived: Arc<Mutex<Option<Instant>>>,
 }
 
 impl Read for ChannelReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         while self.current.is_empty() {
             match self.rx.recv_timeout(READ_TIMEOUT) {
-                Ok(chunk) => self.current = chunk,
+                Ok((chunk, arrived)) => {
+                    self.current = chunk;
+                    *self.arrived.lock() = Some(arrived);
+                }
                 Err(flume::RecvTimeoutError::Disconnected) => return Ok(0),
                 Err(flume::RecvTimeoutError::Timeout) => {
                     return Err(io::Error::new(io::ErrorKind::TimedOut, "no data from the upstream"))
@@ -135,6 +146,67 @@ pub struct Settings {
     pub bitrate: i32,
     /// Opus complexity 0-10; above about 6 CPU usage rises noticeably while the sound barely improves.
     pub complexity: i32,
+}
+
+/// Keeps a paced conversion at the live position.
+///
+/// The pacer emits audio in real time and, after a late source page (network hiccup), shifts its schedule by the delay
+/// instead of dropping anything. The source usually sends the missing audio afterwards in one burst, and from then on
+/// that audio waits in front of the converter: in its input channel and, once that is full, in the TCP buffers and on
+/// the stream server, where no latency limit sees it. Every hiccup adds its length for good; over hours that adds up to
+/// minutes.
+///
+/// This measures how long the audio being decoded has waited since it arrived. When the pacer has added delay (`debt`)
+/// and that delay shows up as backlog, exactly that much decoded audio is dropped, right after the dropout that caused
+/// it, so the jump falls into a gap that is audible anyway. Playback speed never changes. `max_lag` is the safety net
+/// for backlog the pacer did not cause (a source whose clock runs slightly fast).
+pub struct CatchUp {
+    max_lag: Duration,
+    /// Normal wait in front of the pacer (its cushion).
+    cushion: Duration,
+    debt: Arc<crate::hub::Debt>,
+    diagnostics: Arc<crate::hub::Diagnostics>,
+    /// Audio dropped in the current catch-up, in seconds, and whether `max_lag` started it; `Some` while catching up.
+    skipping: Option<(f64, bool)>,
+}
+
+/// Backlog beyond the cushion that counts as real (the gaps between upstream chunks cause some on their own).
+const LAG_TOLERANCE: Duration = Duration::from_millis(750);
+/// While catching up, stop this close to the cushion.
+const LAG_TARGET: Duration = Duration::from_millis(250);
+
+impl CatchUp {
+    pub fn new(
+        max_lag: Duration,
+        cushion: Duration,
+        debt: Arc<crate::hub::Debt>,
+        diagnostics: Arc<crate::hub::Diagnostics>,
+    ) -> Self {
+        Self { max_lag, cushion, debt, diagnostics, skipping: None }
+    }
+
+    /// Whether to drop `seconds` of decoded audio whose data arrived `lag` ago.
+    fn skip(&mut self, lag: Duration, seconds: f64) -> bool {
+        if self.skipping.is_none() {
+            if lag > self.max_lag {
+                self.skipping = Some((0.0, true));
+            } else if self.debt.outstanding() >= crate::hub::MIN_DEBT && lag > self.cushion + LAG_TOLERANCE {
+                self.skipping = Some((0.0, false));
+            }
+        }
+        let Some((skipped, hard)) = self.skipping else { return false };
+        let owed = hard || !self.debt.outstanding().is_zero();
+        if owed && lag > self.cushion + LAG_TARGET {
+            self.skipping = Some((skipped + seconds, hard));
+            self.debt.pay(Duration::from_secs_f64(seconds));
+            return true;
+        }
+        let ms = (skipped * 1000.0) as u64;
+        self.skipping = None;
+        self.diagnostics.skipped_ms.fetch_add(ms, Ordering::Relaxed);
+        warn!("Playback had fallen behind the live position after upstream stalls: skipped {ms} ms of audio to catch up");
+        false
+    }
 }
 
 /// Shared back half: PCM (any rate) -> gain -> 48 kHz -> Opus -> Ogg pages.
@@ -292,8 +364,15 @@ fn limit(sample: f32) -> f32 {
 /// Reads an MP3/AAC/FLAC stream from `rx`, converts it and hands every finished Ogg page to `emit`.
 /// `emit` returns `false` if nobody is listening anymore; the conversion then ends.
 /// Runs blocking and belongs on its own thread.
-pub fn run(rx: flume::Receiver<Bytes>, settings: Settings, mut emit: impl FnMut(Bytes) -> bool) -> Result<(), String> {
-    let source = MediaSourceStream::new(Box::new(ChannelReader { rx, current: Bytes::new() }), Default::default());
+pub fn run(
+    rx: flume::Receiver<Feed>,
+    settings: Settings,
+    mut catch_up: Option<CatchUp>,
+    mut emit: impl FnMut(Bytes) -> bool,
+) -> Result<(), String> {
+    let arrived = Arc::new(Mutex::new(None));
+    let reader = ChannelReader { rx, current: Bytes::new(), arrived: arrived.clone() };
+    let source = MediaSourceStream::new(Box::new(reader), Default::default());
     let probed = symphonia::default::get_probe()
         .format(&Hint::new(), source, &FormatOptions::default(), &MetadataOptions::default())
         .map_err(|e| format!("Format not recognized: {e}"))?;
@@ -344,6 +423,14 @@ pub fn run(rx: flume::Receiver<Bytes>, settings: Settings, mut emit: impl FnMut(
         let channels = spec.channels.count();
         if channels == 0 {
             continue;
+        }
+
+        if let Some(catch_up) = catch_up.as_mut() {
+            let lag = arrived.lock().map_or(Duration::ZERO, |at| at.elapsed());
+            // Decoded anyway so the decoder state stays valid; the audio is simply not passed on.
+            if catch_up.skip(lag, decoded.frames() as f64 / spec.rate.max(1) as f64) {
+                continue;
+            }
         }
         let buf = sample_buf.get_or_insert_with(|| SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
         if (buf.capacity() as u64) < decoded.frames() as u64 * channels as u64 {
@@ -447,6 +534,46 @@ mod tests {
     }
 
     #[test]
+    fn catch_up_pays_back_the_pacer_debt_and_nothing_more() {
+        let diagnostics = Arc::new(crate::hub::Diagnostics::default());
+        let debt = Arc::new(crate::hub::Debt::default());
+        let mut catch_up = CatchUp::new(Duration::from_secs(6), Duration::from_millis(500), debt.clone(), diagnostics.clone());
+        let ms = Duration::from_millis;
+
+        // Normal wait and backlog without debt (e.g. the burst on connect): everything plays
+        assert!(!catch_up.skip(ms(700), 0.026));
+        assert!(!catch_up.skip(ms(4_000), 0.026));
+
+        // A 2 s hiccup made the pacer shift by 2 s, and the source sent the missing audio afterwards
+        debt.add(ms(2_000));
+        assert!(catch_up.skip(ms(2_600), 1.0));
+        assert!(catch_up.skip(ms(1_600), 1.0));
+        // Debt paid: the rest plays even though some backlog is left
+        assert!(!catch_up.skip(ms(1_000), 0.026));
+        assert_eq!(debt.outstanding(), Duration::ZERO);
+        assert_eq!(diagnostics.skipped_ms.load(Ordering::Relaxed), 2_000);
+
+        // Tiny debts from jitter are left alone
+        debt.add(ms(10));
+        assert!(!catch_up.skip(ms(2_000), 0.026));
+    }
+
+    #[test]
+    fn catch_up_safety_net_skips_from_max_lag_down_to_the_cushion() {
+        let diagnostics = Arc::new(crate::hub::Diagnostics::default());
+        let mut catch_up =
+            CatchUp::new(Duration::from_secs(6), Duration::from_millis(500), Arc::default(), diagnostics.clone());
+        let ms = Duration::from_millis;
+
+        assert!(catch_up.skip(ms(300_000), 1.0));
+        assert!(catch_up.skip(ms(5_000), 1.0));
+        assert!(catch_up.skip(ms(800), 0.5));
+        assert!(!catch_up.skip(ms(600), 0.026), "back at the live position");
+        assert_eq!(diagnostics.skipped_ms.load(Ordering::Relaxed), 2_500);
+        assert!(!catch_up.skip(ms(2_000), 0.026));
+    }
+
+    #[test]
     fn downmix_keeps_center_and_mono() {
         assert_eq!(downmix(&[0.3]), (0.3, 0.3));
         assert_eq!(downmix(&[0.1, 0.2]), (0.1, 0.2));
@@ -485,13 +612,13 @@ mod tests {
         let data = Bytes::from(std::fs::read(path).unwrap());
         let (tx, rx) = flume::bounded(4096);
         for chunk in data.chunks(4096) {
-            tx.send(Bytes::copy_from_slice(chunk)).unwrap();
+            tx.send((Bytes::copy_from_slice(chunk), Instant::now())).unwrap();
         }
         drop(tx);
 
         let started = std::time::Instant::now();
         let mut pages = 0u64;
-        run(rx, Settings { bitrate: 128_000, complexity: std::env::var("TEST_COMPLEXITY").ok().and_then(|v| v.parse().ok()).unwrap_or(10) }, |_| {
+        run(rx, Settings { bitrate: 128_000, complexity: std::env::var("TEST_COMPLEXITY").ok().and_then(|v| v.parse().ok()).unwrap_or(10) }, None, |_| {
             pages += 1;
             true
         })
