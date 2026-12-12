@@ -8,6 +8,8 @@ description = "Lavalink-v4-compatible audio node in Rust: one upstream stream pe
 [dependencies]
 songbird = { version = "0.6", default-features = false, features = ["driver", "rustls", "tungstenite"] }
 symphonia = { version = "0.6.1", default-features = false, features = ["ogg", "vorbis", "mp3", "aac", "isomp4", "flac"] }
+# songbird still reads the Ogg Opus pages with its own symphonia 0.5; it only gets the Ogg reader through this feature
+symphonia-songbird = { package = "symphonia", version = "0.5.5", default-features = false, features = ["ogg"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net"] }
 axum = { version = "0.8", features = ["ws"] }
 reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls"] }

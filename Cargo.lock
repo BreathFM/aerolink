@@ -39,6 +39,7 @@ dependencies = [
  "serde_json",
  "songbird",
  "subtle",
+ "symphonia 0.5.5",
  "symphonia 0.6.1",
  "sysinfo",
  "tokio",
@@ -3483,6 +3484,7 @@ checksum = "5773a4c030a19d9bfaa090f49746ff35c75dfddfa700df7a5939d5e076a57039"
 dependencies = [
  "lazy_static",
  "symphonia-core 0.5.5",
+ "symphonia-format-ogg 0.5.5",
  "symphonia-metadata 0.5.5",
 ]
 
@@ -3500,7 +3502,7 @@ dependencies = [
  "symphonia-codec-vorbis",
  "symphonia-core 0.6.1",
  "symphonia-format-isomp4",
- "symphonia-format-ogg",
+ "symphonia-format-ogg 0.6.1",
  "symphonia-format-riff",
  "symphonia-metadata 0.6.1",
 ]
@@ -3613,6 +3615,18 @@ dependencies = [
 
 [[package]]
 name = "symphonia-format-ogg"
+version = "0.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b4955c67c1ed3aa8ae8428d04ca8397fbef6a19b2b051e73b5da8b1435639cb"
+dependencies = [
+ "log",
+ "symphonia-core 0.5.5",
+ "symphonia-metadata 0.5.5",
+ "symphonia-utils-xiph",
+]
+
+[[package]]
+name = "symphonia-format-ogg"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b5495e7f7e3c7035328d82b6d6e377eef289bb0c4105bdeb557fc93a833f994"
@@ -3658,6 +3672,16 @@ dependencies = [
  "regex-lite",
  "smallvec",
  "symphonia-core 0.6.1",
+]
+
+[[package]]
+name = "symphonia-utils-xiph"
+version = "0.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee27c85ab799a338446b68eec77abf42e1a6f1bb490656e121c6e27bfbab9f16"
+dependencies = [
+ "symphonia-core 0.5.5",
+ "symphonia-metadata 0.5.5",
 ]
 
 [[package]]
