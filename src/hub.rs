@@ -210,6 +210,11 @@ impl Pacer {
         if page.len() < 14 || u64::from_le_bytes(page[6..14].try_into().expect("8 Bytes")) == 0 {
             return;
         }
+        self.tick();
+    }
+
+    /// Blocks until the next 20 ms of audio are due.
+    fn tick(&mut self) {
         let now = Instant::now();
         let anchor = *self.anchor.get_or_insert(now + self.cushion);
         let due = anchor + self.offset;
@@ -244,6 +249,29 @@ impl Pacer {
             }
         }
         self.offset += Duration::from_millis(20);
+    }
+}
+
+/// The converted base stream: paced, and only encoded while a player reads it directly.
+struct BaseOutput {
+    pacer: Pacer,
+    shared: Arc<Shared>,
+}
+
+impl transcode::Output for BaseOutput {
+    fn pace(&mut self) {
+        self.pacer.tick();
+    }
+
+    fn wanted(&self) -> bool {
+        // While the base is not encoded, nothing is pushed that would notice a player that left
+        let mut state = self.shared.state.lock();
+        state.subs.retain(|s| !s.tx.is_disconnected());
+        !state.subs.is_empty()
+    }
+
+    fn emit(&mut self, page: Bytes) -> bool {
+        self.shared.push_synth(page)
     }
 }
 
@@ -285,6 +313,9 @@ pub struct Shared {
     transcoder_done: AtomicBool,
     /// Whether the transcoder has delivered audio yet (otherwise an error counts as "format not supported").
     transcoder_emitted: AtomicBool,
+    /// Whether this base stream is converted here; its volume variants then take the decoded audio from `taps`.
+    transcoding: AtomicBool,
+    taps: transcode::Taps,
     warmup: Duration,
 }
 
@@ -676,6 +707,8 @@ impl StreamHub {
             epoch: self.epoch,
             transcoder_done: AtomicBool::new(false),
             transcoder_emitted: AtomicBool::new(false),
+            transcoding: AtomicBool::new(false),
+            taps: transcode::Taps::default(),
             warmup: self.cfg.stream_warmup,
         });
         streams.insert((url.to_string(), variant), shared.clone());
@@ -748,7 +781,7 @@ impl Shared {
             };
             // Only a stream that already played is worth reconnecting; a broken URL fails right away.
             let was_ready = matches!(*self.ready.borrow(), Ready::Ok);
-            let has_subs = !self.state.lock().subs.is_empty();
+            let has_subs = !self.state.lock().subs.is_empty() || !self.taps.is_empty();
             if connected_at.elapsed() >= RECONNECT_RESET_AFTER {
                 failures = 0;
             }
@@ -837,7 +870,7 @@ impl Shared {
                 }
             }
 
-            let has_subs = !self.state.lock().subs.is_empty();
+            let has_subs = !self.state.lock().subs.is_empty() || !self.taps.is_empty();
             if has_subs {
                 empty_since = None;
             } else if empty_since.get_or_insert_with(Instant::now).elapsed() > hub.cfg.idle_ingest_timeout {
@@ -848,7 +881,8 @@ impl Shared {
     }
 
     /// Volume variant: fed by the base stream (shared with all other players), applies the gain and encodes once more.
-    /// All players with this volume get the result via passthrough.
+    /// All players with this volume get the result via passthrough. A converted base stream hands over its decoded
+    /// audio; an Opus upstream is decoded here.
     async fn run_variant(self: &Arc<Self>, hub: &Arc<StreamHub>, variant: Variant) -> Result<(), String> {
         let base = hub.subscribe(&self.url, Variant::default(), false).await?;
         info!(url = %self.url, step = variant.step, kbps = variant.kbps, "Variant started ({:+.1} dB)", variant.step as f32 * 0.5);
@@ -866,30 +900,52 @@ impl Shared {
             hub.cfg.opus_bitrate
         };
         let complexity = hub.cfg.opus_complexity;
-        // A transcoded base stream is already paced with a cushion; behind it the variant only needs a short lead of its
-        // own for the time its own decoding and encoding take.
-        let base_paced = hub
-            .streams
-            .lock()
-            .get(&(self.url.clone(), Variant::default()))
-            .is_some_and(|b| b.transcoder_emitted.load(Ordering::Relaxed));
-        let cushion = if base_paced { VARIANT_CUSHION.min(hub.cfg.stream_cushion) } else { hub.cfg.stream_cushion };
         let gain = transcode::gain_for_step(variant.step);
-        // The variant's pacer waits for the base stream; the base subscription pays that delay back
-        let debt = base.source.debt.clone();
-        let spawned = std::thread::Builder::new().name("variant".into()).spawn(move || {
-            let mut pacer = Pacer::new(cushion).with_debt(debt);
-            let result = catch_panic(|| {
-                transcode::run_opus_gain(base.source, transcode::Settings { bitrate, complexity }, gain, |page| {
-                    pacer.wait(&page);
-                    shared.push_synth(page)
+        let settings = transcode::Settings { bitrate, complexity };
+        let base_shared = hub.streams.lock().get(&(self.url.clone(), Variant::default())).cloned();
+        let spawned = match base_shared.filter(|b| b.transcoding.load(Ordering::Relaxed)) {
+            // Converted here: take the decoded audio straight from the converter instead of decoding its Opus again.
+            // The frames arrive paced, so a short lead covers the time encoding takes. The converter's pacer books
+            // and pays back any stall, so this one books nothing.
+            Some(base_shared) => {
+                drop(base);
+                let (tx, rx) = flume::bounded(SUB_QUEUE_CAPACITY);
+                base_shared.taps.add(tx);
+                let cushion = VARIANT_CUSHION.min(hub.cfg.stream_cushion);
+                std::thread::Builder::new().name("variant".into()).spawn(move || {
+                    let mut pacer = Pacer::new(cushion);
+                    let result = catch_panic(|| {
+                        transcode::run_pcm_gain(rx, settings, gain, |page| {
+                            pacer.wait(&page);
+                            shared.push_synth(page)
+                        })
+                    });
+                    if let Err(e) = result {
+                        warn!(url = %shared.url, "Variant ended: {e}");
+                    }
+                    shared.transcoder_done.store(true, Ordering::Relaxed);
                 })
-            });
-            if let Err(e) = result {
-                warn!(url = %shared.url, "Variant ended: {e}");
             }
-            shared.transcoder_done.store(true, Ordering::Relaxed);
-        });
+            // An Opus upstream: decode its pages, apply the gain, encode again. It is not paced by us, so the variant
+            // keeps the full cushion; whatever its pacer waits for, the base subscription pays back.
+            None => {
+                let cushion = hub.cfg.stream_cushion;
+                let debt = base.source.debt.clone();
+                std::thread::Builder::new().name("variant".into()).spawn(move || {
+                    let mut pacer = Pacer::new(cushion).with_debt(debt);
+                    let result = catch_panic(|| {
+                        transcode::run_opus_gain(base.source, settings, gain, |page| {
+                            pacer.wait(&page);
+                            shared.push_synth(page)
+                        })
+                    });
+                    if let Err(e) = result {
+                        warn!(url = %shared.url, "Variant ended: {e}");
+                    }
+                    shared.transcoder_done.store(true, Ordering::Relaxed);
+                })
+            }
+        };
         spawned.map_err(|e| format!("Could not start thread: {e}"))?;
 
         let mut empty_since: Option<Instant> = None;
@@ -932,13 +988,11 @@ impl Shared {
                 hub.diagnostics.clone(),
             )
         });
+        self.transcoding.store(true, Ordering::Relaxed);
         let spawned = std::thread::Builder::new().name("transcode".into()).spawn(move || {
-            let mut pacer = Pacer::new(cushion).with_debt(debt);
+            let out = BaseOutput { pacer: Pacer::new(cushion).with_debt(debt), shared: shared.clone() };
             let result = catch_panic(|| {
-                transcode::run(rx, transcode::Settings { bitrate, complexity }, catch_up, |page| {
-                    pacer.wait(&page);
-                    shared.push_synth(page)
-                })
+                transcode::run(rx, transcode::Settings { bitrate, complexity }, catch_up, Some(&shared.taps), out)
             });
             match result {
                 Ok(()) => {}
@@ -1764,6 +1818,95 @@ mod tests {
             .unwrap();
             assert_eq!(packets, 100, "{name}");
         }
+    }
+
+    /// Network test: players on several volumes of a converted stream all hear audio at their level, the variants take
+    /// the converter's decoded audio, and the base stream nobody reads is not encoded.
+    /// `TEST_STREAM_URL=<mp3 stream> cargo test variants_of_a_converted_stream -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn variants_of_a_converted_stream_are_audible() {
+        use songbird::input::core::audio::{AudioBufferRef, Signal};
+        use songbird::input::{codecs::{get_codec_registry, get_probe}, AudioStream, Input, LiveInput};
+
+        let url = std::env::var("TEST_STREAM_URL").expect("TEST_STREAM_URL setzen");
+        let cfg = Arc::new(Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            password: "test".into(),
+            player_update_interval: Duration::from_secs(5),
+            stats_interval: Duration::from_secs(60),
+            track_stuck_threshold: Duration::from_secs(10),
+            opus_bitrate: 128_000,
+            opus_complexity: 5,
+            idle_ingest_timeout: Duration::from_secs(5),
+            allow_private_hosts: false,
+            allowed_hosts: Vec::new(),
+            shared_transcode: true,
+            volume_variants: true,
+            max_variants_per_stream: 8,
+            stream_warmup: Duration::ZERO,
+            max_latency: Duration::from_secs(6),
+            stream_cushion: Duration::from_secs(2),
+        });
+        let hub = StreamHub::new(cfg);
+        let variants = [Variant { step: 0, kbps: 64 }, Variant { step: -12, kbps: 64 }, Variant { step: -24, kbps: 64 }];
+        let mut players = Vec::new();
+        for variant in variants {
+            players.push((variant, hub.subscribe(&url, variant, true).await.expect("subscribe")));
+        }
+        let base = hub.streams.lock().get(&(url.clone(), Variant::default())).cloned().expect("base stream");
+        assert!(base.transcoding.load(Ordering::Relaxed), "a test MP3/AAC stream is needed");
+
+        let mut peaks = Vec::new();
+        for (variant, sub) in players {
+            let input = Input::Live(LiveInput::Raw(AudioStream { input: Box::new(sub.source) }), None);
+            let peak = tokio::task::spawn_blocking(move || {
+                let Input::Live(live, _) = input else { unreachable!() };
+                let LiveInput::Parsed(mut parsed) = live.promote(get_codec_registry(), get_probe()).expect("parse") else {
+                    panic!("not parsed")
+                };
+                let mut peak = 0f32;
+                for _ in 0..250 {
+                    let packet = parsed.format.next_packet().expect("packet");
+                    if let Ok(AudioBufferRef::F32(buf)) = parsed.decoder.decode(&packet) {
+                        peak = buf.chan(0).iter().fold(peak, |m, s| m.max(s.abs()));
+                    }
+                }
+                peak
+            })
+            .await
+            .unwrap();
+            println!("step {:>3}: peak {peak:.3}", variant.step);
+            peaks.push(peak);
+        }
+        assert!(peaks[0] > 0.05, "silence on the loudest variant");
+        // -6 dB per 12 steps; music changes in between, so only roughly
+        assert!(peaks[1] < peaks[0] && peaks[2] < peaks[1], "levels do not follow the volume: {peaks:?}");
+        let base_pages = base.state.lock().next_seq;
+        println!("base stream pages while only variants listened: {base_pages}");
+        assert!(base_pages < 20, "base stream was encoded although nobody read it");
+
+        // A guild at 100 % on a 128 kbps channel joins: the base stream is encoded again and plays
+        let sub = hub.subscribe(&url, Variant::default(), true).await.expect("base subscriber");
+        let input = Input::Live(LiveInput::Raw(AudioStream { input: Box::new(sub.source) }), None);
+        let peak = tokio::task::spawn_blocking(move || {
+            let Input::Live(live, _) = input else { unreachable!() };
+            let LiveInput::Parsed(mut parsed) = live.promote(get_codec_registry(), get_probe()).expect("parse") else {
+                panic!("not parsed")
+            };
+            let mut peak = 0f32;
+            for _ in 0..150 {
+                let packet = parsed.format.next_packet().expect("packet");
+                if let Ok(AudioBufferRef::F32(buf)) = parsed.decoder.decode(&packet) {
+                    peak = buf.chan(0).iter().fold(peak, |m, s| m.max(s.abs()));
+                }
+            }
+            peak
+        })
+        .await
+        .unwrap();
+        println!("base after resuming: peak {peak:.3}");
+        assert!(peak > 0.05, "silence on the resumed base stream");
     }
 
     /// Network test: a subscriber reads about 50 s in a row and must get through track changes (chained Ogg streams)

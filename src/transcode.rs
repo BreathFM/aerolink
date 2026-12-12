@@ -207,55 +207,35 @@ impl CatchUp {
     }
 }
 
-/// Shared back half: PCM (any rate) -> gain -> 48 kHz -> Opus -> Ogg pages.
-struct Pipeline {
-    encoder: Encoder,
-    writer: OggWriter,
+/// Front half: PCM (any rate, any channel count) -> 48 kHz stereo frames of 20 ms, interleaved.
+struct Frames {
     resampler: Option<FftFixedInOut<f32>>,
     resampled: Vec<Vec<f32>>,
     source_rate: u32,
-    gain: f32,
     in_ch: [Vec<f32>; 2],
     out_ch: [Vec<f32>; 2],
-    pcm: Vec<f32>,
-    packet_buf: Vec<u8>,
-    granule: u64,
+    frame: Vec<f32>,
 }
 
-impl Pipeline {
-    /// Creates the pipeline and sends the two header pages. `None` if nobody is listening anymore.
-    fn new(settings: &Settings, gain: f32, emit: &mut impl FnMut(Bytes) -> bool) -> Result<Option<Self>, String> {
-        let mut encoder = Encoder::new(TARGET_RATE, Channels::Stereo, Application::Audio).map_err(|e| e.to_string())?;
-        encoder.set_bitrate(Bitrate::Bits(settings.bitrate)).map_err(|e| e.to_string())?;
-        encoder.set_complexity(settings.complexity.clamp(0, 10)).map_err(|e| e.to_string())?;
-        let pre_skip = encoder.get_lookahead().unwrap_or(312).max(0) as u16;
-
-        let mut writer = OggWriter { serial: rand::random(), sequence: 0 };
-        if !emit(writer.page(0x02, 0, &opus_head(pre_skip))) || !emit(writer.page(0, 0, &opus_tags())) {
-            return Ok(None);
-        }
-        Ok(Some(Self {
-            encoder,
-            writer,
+impl Frames {
+    fn new() -> Self {
+        Self {
             resampler: None,
             resampled: Vec::new(),
             source_rate: 0,
-            gain,
             in_ch: [Vec::new(), Vec::new()],
             out_ch: [Vec::new(), Vec::new()],
-            pcm: vec![0f32; FRAME_SAMPLES * 2],
-            packet_buf: vec![0u8; MAX_PACKET],
-            granule: pre_skip as u64,
-        }))
+            frame: vec![0f32; FRAME_SAMPLES * 2],
+        }
     }
 
-    /// Accepts interleaved PCM. `false` = nobody is listening anymore.
+    /// Accepts interleaved PCM and hands every complete frame to `each`. `false` from `each` stops and is returned.
     fn push(
         &mut self,
         samples: &[f32],
         channels: usize,
         rate: u32,
-        emit: &mut impl FnMut(Bytes) -> bool,
+        mut each: impl FnMut(&[f32]) -> Result<bool, String>,
     ) -> Result<bool, String> {
         if rate != self.source_rate {
             // First data, or the station switched its sample rate (e.g. for an ad break): set up a matching resampler.
@@ -305,25 +285,122 @@ impl Pipeline {
         }
 
         let mut offset = 0;
-        while self.out_ch[0].len() - offset >= FRAME_SAMPLES {
+        let mut go_on = true;
+        while go_on && self.out_ch[0].len() - offset >= FRAME_SAMPLES {
             for i in 0..FRAME_SAMPLES {
-                self.pcm[i * 2] = limit(self.out_ch[0][offset + i] * self.gain);
-                self.pcm[i * 2 + 1] = limit(self.out_ch[1][offset + i] * self.gain);
+                self.frame[i * 2] = self.out_ch[0][offset + i];
+                self.frame[i * 2 + 1] = self.out_ch[1][offset + i];
             }
             offset += FRAME_SAMPLES;
-
-            let len = self
-                .encoder
-                .encode_float(&self.pcm, &mut self.packet_buf)
-                .map_err(|e| format!("Opus encoder: {e}"))?;
-            self.granule += FRAME_SAMPLES as u64;
-            if !emit(self.writer.page(0, self.granule, &self.packet_buf[..len])) {
-                return Ok(false);
-            }
+            go_on = each(&self.frame)?;
         }
         self.out_ch[0].drain(..offset);
         self.out_ch[1].drain(..offset);
-        Ok(true)
+        Ok(go_on)
+    }
+}
+
+/// Back half: 20 ms frame -> gain -> Opus -> Ogg page. One per output stream.
+struct OpusOut {
+    encoder: Encoder,
+    writer: OggWriter,
+    gain: f32,
+    pcm: Vec<f32>,
+    packet_buf: Vec<u8>,
+    granule: u64,
+}
+
+impl OpusOut {
+    /// Creates the encoder and sends the two header pages. `None` if nobody is listening anymore.
+    fn new(settings: &Settings, gain: f32, emit: &mut impl FnMut(Bytes) -> bool) -> Result<Option<Self>, String> {
+        let mut encoder = Encoder::new(TARGET_RATE, Channels::Stereo, Application::Audio).map_err(|e| e.to_string())?;
+        encoder.set_bitrate(Bitrate::Bits(settings.bitrate)).map_err(|e| e.to_string())?;
+        encoder.set_complexity(settings.complexity.clamp(0, 10)).map_err(|e| e.to_string())?;
+        let pre_skip = encoder.get_lookahead().unwrap_or(312).max(0) as u16;
+
+        let mut writer = OggWriter { serial: rand::random(), sequence: 0 };
+        if !emit(writer.page(0x02, 0, &opus_head(pre_skip))) || !emit(writer.page(0, 0, &opus_tags())) {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            encoder,
+            writer,
+            gain,
+            pcm: vec![0f32; FRAME_SAMPLES * 2],
+            packet_buf: vec![0u8; MAX_PACKET],
+            granule: pre_skip as u64,
+        }))
+    }
+
+    /// Encodes one interleaved stereo frame of 20 ms into an Ogg page.
+    fn encode(&mut self, frame: &[f32]) -> Result<Bytes, String> {
+        for (out, sample) in self.pcm.iter_mut().zip(frame) {
+            *out = limit(sample * self.gain);
+        }
+        let len = self
+            .encoder
+            .encode_float(&self.pcm, &mut self.packet_buf)
+            .map_err(|e| format!("Opus encoder: {e}"))?;
+        self.granule += FRAME_SAMPLES as u64;
+        Ok(self.writer.page(0, self.granule, &self.packet_buf[..len]))
+    }
+
+    /// Forgets the audio before a pause in encoding, so the first frame after it does not lean on stale audio.
+    fn reset(&mut self) {
+        let _ = self.encoder.reset_state();
+    }
+}
+
+/// A converted 20 ms frame (48 kHz stereo, interleaved) as volume variants receive it.
+pub type PcmFrame = Arc<[f32]>;
+
+/// Volume variants fed straight from the converter's decoded audio: they skip decoding the base stream's Opus again,
+/// and their sound is encoded only once.
+#[derive(Default)]
+pub struct Taps(Mutex<Vec<flume::Sender<PcmFrame>>>);
+
+impl Taps {
+    pub fn add(&self, tx: flume::Sender<PcmFrame>) {
+        self.0.lock().push(tx);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.lock().is_empty()
+    }
+
+    fn send(&self, frame: &[f32]) {
+        let mut taps = self.0.lock();
+        if taps.is_empty() {
+            return;
+        }
+        let frame: PcmFrame = Arc::from(frame);
+        taps.retain(|tx| match tx.try_send(frame.clone()) {
+            Ok(()) => true,
+            // A variant that fell many seconds behind loses this frame instead of holding up the station
+            Err(flume::TrySendError::Full(_)) => {
+                debug!("Variant is behind, dropped a frame for it");
+                true
+            }
+            Err(flume::TrySendError::Disconnected(_)) => false,
+        });
+    }
+}
+
+/// Where the converter delivers the base stream.
+pub trait Output {
+    /// Called once per 20 ms frame right before it goes out; a paced output blocks here until the frame is due.
+    fn pace(&mut self) {}
+    /// Whether anyone reads the base stream itself. If not, its encoding pauses (volume variants still get the audio).
+    fn wanted(&self) -> bool {
+        true
+    }
+    /// Delivers an Ogg page. `false` = nobody is listening anymore; the conversion then ends.
+    fn emit(&mut self, page: Bytes) -> bool;
+}
+
+impl<F: FnMut(Bytes) -> bool> Output for F {
+    fn emit(&mut self, page: Bytes) -> bool {
+        self(page)
     }
 }
 
@@ -370,11 +447,13 @@ fn open(source: impl MediaSource + 'static) -> Result<Box<dyn FormatReader>, Str
 /// Reads an MP3/AAC/FLAC stream from `rx`, converts it and hands every finished Ogg page to `emit`.
 /// `emit` returns `false` if nobody is listening anymore; the conversion then ends.
 /// Runs blocking and belongs on its own thread.
+/// `taps` receive every converted frame for their volume variants.
 pub fn run(
     rx: flume::Receiver<Feed>,
     settings: Settings,
     mut catch_up: Option<CatchUp>,
-    mut emit: impl FnMut(Bytes) -> bool,
+    taps: Option<&Taps>,
+    mut out: impl Output,
 ) -> Result<(), String> {
     let arrived = Arc::new(Mutex::new(None));
     let mut format = open(ChannelReader { rx, current: Bytes::new(), arrived: arrived.clone() })?;
@@ -387,7 +466,11 @@ pub fn run(
         .make_audio_decoder(&params, &AudioDecoderOptions::default())
         .map_err(|e| format!("Codec not supported: {e}"))?;
 
-    let Some(mut pipeline) = Pipeline::new(&settings, 1.0, &mut emit)? else { return Ok(()) };
+    let Some(mut base) = OpusOut::new(&settings, 1.0, &mut |page| out.emit(page))? else { return Ok(()) };
+    let mut frames = Frames::new();
+    // The base stream is encoded until it has delivered audio (that makes it ready), then only while someone reads it
+    let mut base_started = false;
+    let mut base_paused = false;
     let mut samples: Vec<f32> = Vec::new();
     let mut errors = 0u32;
 
@@ -439,7 +522,31 @@ pub fn run(
             }
         }
         decoded.copy_to_vec_interleaved(&mut samples);
-        if !pipeline.push(&samples, channels, spec.rate(), &mut emit)? {
+        let go_on = frames.push(&samples, channels, spec.rate(), |frame| {
+            // Encode first, then wait: the page goes out on time however long encoding took
+            let page = if !base_started || out.wanted() {
+                if base_paused {
+                    base.reset();
+                    base_paused = false;
+                }
+                Some(base.encode(frame)?)
+            } else {
+                base_paused = true;
+                None
+            };
+            out.pace();
+            if let Some(taps) = taps {
+                taps.send(frame);
+            }
+            match page {
+                Some(page) => {
+                    base_started = true;
+                    Ok(out.emit(page))
+                }
+                None => Ok(true),
+            }
+        })?;
+        if !go_on {
             return Ok(());
         }
     }
@@ -457,7 +564,8 @@ pub fn run_opus_gain(
     let track_id = format.first_track(TrackType::Audio).ok_or("no audio track")?.id;
 
     let mut decoder = opus2::Decoder::new(TARGET_RATE, Channels::Stereo).map_err(|e| e.to_string())?;
-    let Some(mut pipeline) = Pipeline::new(&settings, gain, &mut emit)? else { return Ok(()) };
+    let Some(mut encoder) = OpusOut::new(&settings, gain, &mut emit)? else { return Ok(()) };
+    let mut frames = Frames::new();
     // An Opus packet contains at most 120 ms
     let mut pcm = vec![0f32; 5760 * 2];
 
@@ -472,7 +580,7 @@ pub fn run_opus_gain(
         if packet.track_id != track_id {
             continue;
         }
-        let frames = match decoder.decode_float(&packet.data, &mut pcm, false) {
+        let decoded = match decoder.decode_float(&packet.data, &mut pcm, false) {
             Ok(n) => n,
             // Broken packet: let the decoder conceal the loss (20 ms) instead of leaving a gap in the timeline
             Err(_) => match decoder.decode_float(&[], &mut pcm[..FRAME_SAMPLES * 2], false) {
@@ -480,10 +588,27 @@ pub fn run_opus_gain(
                 Err(_) => continue,
             },
         };
-        if !pipeline.push(&pcm[..frames * 2], 2, TARGET_RATE, &mut emit)? {
+        if !frames.push(&pcm[..decoded * 2], 2, TARGET_RATE, |frame| Ok(emit(encoder.encode(frame)?)))? {
             return Ok(());
         }
     }
+}
+
+/// Volume variant of a converted stream: takes the converter's frames, applies `gain` and encodes once.
+pub fn run_pcm_gain(
+    rx: flume::Receiver<PcmFrame>,
+    settings: Settings,
+    gain: f32,
+    mut emit: impl FnMut(Bytes) -> bool,
+) -> Result<(), String> {
+    let Some(mut encoder) = OpusOut::new(&settings, gain, &mut emit)? else { return Ok(()) };
+    // Ends when the converter ends (it drops the sender)
+    while let Ok(frame) = rx.recv() {
+        if !emit(encoder.encode(&frame)?) {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Volume (0-1000 %, 100 = unchanged) -> level in 0.5 dB steps. Level 0 means unchanged.
@@ -663,7 +788,7 @@ mod tests {
         let settings = || Settings { bitrate: 128_000, complexity: 5 };
         let mut ogg = Vec::new();
         let mut pages = 0;
-        run(rx, settings(), None, |page| {
+        run(rx, settings(), None, None, |page: Bytes| {
             ogg.extend_from_slice(&page);
             pages += 1;
             true
@@ -703,6 +828,59 @@ mod tests {
         assert!((0.09..0.16).contains(&loudest), "peak {loudest}");
     }
 
+    #[test]
+    fn variants_get_the_decoded_audio_and_an_unread_base_pauses() {
+        let (tx, rx) = flume::bounded(1024);
+        for chunk in sine_wav(44_100, 2).chunks(4096) {
+            tx.send((Bytes::copy_from_slice(chunk), Instant::now())).unwrap();
+        }
+        drop(tx);
+
+        /// A base stream nobody reads (all guilds are on variants), but that one player joins midway
+        struct Base {
+            pages: Arc<std::sync::atomic::AtomicUsize>,
+            paced: usize,
+        }
+        impl Output for Base {
+            fn pace(&mut self) {
+                self.paced += 1;
+            }
+            fn wanted(&self) -> bool {
+                (60..80).contains(&self.paced)
+            }
+            fn emit(&mut self, _: Bytes) -> bool {
+                self.pages.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+        }
+        let base_pages = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let taps = Taps::default();
+        let (vtx, vrx) = flume::bounded(1024);
+        taps.add(vtx);
+        let settings = || Settings { bitrate: 64_000, complexity: 5 };
+        run(rx, settings(), None, Some(&taps), Base { pages: base_pages.clone(), paced: 0 }).unwrap();
+        drop(taps);
+        // 2 headers, the first audio page (makes the stream ready) and the 20 frames while someone listened
+        assert_eq!(base_pages.load(Ordering::Relaxed), 2 + 1 + 20);
+
+        let mut decoder = opus2::Decoder::new(TARGET_RATE, Channels::Stereo).unwrap();
+        let mut pcm = vec![0f32; 5760 * 2];
+        let (mut pages, mut loudest) = (0, 0f32);
+        run_pcm_gain(vrx, settings(), gain_for_step(-12), |page| {
+            pages += 1;
+            if pages > 2 {
+                let n = decoder.decode_float(&page[27 + page[26] as usize..], &mut pcm, false).unwrap();
+                loudest = pcm[..n * 2].iter().fold(loudest, |m, s| m.max(s.abs()));
+            }
+            true
+        })
+        .unwrap();
+        // The variant got every frame although the base was mostly not encoded
+        assert!((95..=102).contains(&pages), "{pages} pages");
+        // The tone peaks at 0.24; at -6 dB about 0.12
+        assert!((0.09..0.16).contains(&loudest), "peak {loudest}");
+    }
+
     /// Benchmark: `TEST_MP3=/path/file.mp3 cargo test --release bench_transcode -- --ignored --nocapture`
     /// Shows how many CPU seconds the conversion needs per second of audio.
     #[test]
@@ -718,7 +896,7 @@ mod tests {
 
         let started = std::time::Instant::now();
         let mut pages = 0u64;
-        run(rx, Settings { bitrate: 128_000, complexity: std::env::var("TEST_COMPLEXITY").ok().and_then(|v| v.parse().ok()).unwrap_or(10) }, None, |_| {
+        run(rx, Settings { bitrate: 128_000, complexity: std::env::var("TEST_COMPLEXITY").ok().and_then(|v| v.parse().ok()).unwrap_or(10) }, None, None, |_: Bytes| {
             pages += 1;
             true
         })
@@ -728,3 +906,4 @@ mod tests {
         println!("{audio:.1} s of audio in {cpu:.3} s => {:.2}% of one core in real time", cpu / audio * 100.0);
     }
 }
+
