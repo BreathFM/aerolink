@@ -23,7 +23,7 @@ use axum::{
     Json, Router,
 };
 use dashmap::DashMap;
-use rand::{distributions::Alphanumeric, Rng};
+use rand::{distr::Alphanumeric, RngExt};
 use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
@@ -386,7 +386,7 @@ async fn websocket(State(state): State<Arc<AppState>>, headers: HeaderMap, ws: W
 }
 
 fn new_session_id() -> String {
-    rand::thread_rng().sample_iter(&Alphanumeric).take(16).map(char::from).collect::<String>().to_lowercase()
+    rand::rng().sample_iter(&Alphanumeric).take(16).map(char::from).collect::<String>().to_lowercase()
 }
 
 async fn run_socket(state: Arc<AppState>, mut socket: WebSocket, user_id: u64, resume_id: Option<String>, client: String) {
