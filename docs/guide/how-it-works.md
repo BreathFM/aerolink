@@ -50,7 +50,9 @@ while a guild plays it directly; when all guilds are on variants it pauses. With
 40 % less CPU than decoding the base stream again for every variant. A variant of an Opus upstream still decodes it.
 
 Each variant costs an encoder thread, so a stream has at most `MAX_VARIANTS_PER_STREAM` of them. Beyond that a player
-shares the nearest existing variant and applies the small remaining difference itself.
+shares the nearest existing variant. A difference of up to 1 dB is left alone; a larger one the player applies itself,
+which takes it off passthrough: Songbird then decodes and encodes again for that guild alone, which costs about twice a
+whole variant. A variant is cheaper than even one such guild, hence the default of 16.
 
 A variant runs 300 ms behind the converter (at most `STREAM_CUSHION_MS`). That lead absorbs the time its encoding takes,
 so a CPU hiccup on a busy server does not become silence for every guild on the variant.

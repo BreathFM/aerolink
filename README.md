@@ -100,10 +100,10 @@ Or without Docker: `cargo run --release` (needs `cmake` and a C compiler for the
 | `TRACK_STUCK_THRESHOLD_MS` | `10000` | Silence from upstream before `TrackStuckEvent` is sent |
 | `OPUS_BITRATE` | `128000` | Bitrate when re-encoding is needed (also for the MP3→Opus conversion) |
 | `STREAM_CUSHION_MS` | `2000` | Fixed lead of node-generated streams against source jitter: stalls up to this long stay inaudible, at a constant delay of the same length; `0` = no buffer |
-| `OPUS_COMPLEXITY` | `5` | Opus encoder complexity 0–10; each step above costs noticeably more CPU (7 needs about a third more than 5) for a barely audible improvement |
+| `OPUS_COMPLEXITY` | `5` | Opus encoder complexity 0–10; each step above costs noticeably more CPU (7 needs about a third more than 5) for a barely audible improvement; 4 needs about a quarter less than 5 |
 | `IDLE_INGEST_TIMEOUT_SECONDS` | `15` | Close the upstream connection when nobody listens anymore |
 | `VOLUME_VARIANTS` | `true` | Amplify/encode once per volume level and distribute via passthrough |
-| `MAX_VARIANTS_PER_STREAM` | `8` | Volume variants per stream at most; further volumes share the nearest one |
+| `MAX_VARIANTS_PER_STREAM` | `16` | Volume variants per stream at most; further volumes share the nearest one |
 | `SHARED_TRANSCODE` | `true` | Convert MP3/AAC/FLAC to Opus once per stream |
 | `MAX_LATENCY_MS` | `6000` | Upper limit of buffered audio per player; beyond it playback skips to the live position |
 | `STREAM_WARMUP_MS` | `0` | Discard audio right after connecting (see Latency, burst) |
