@@ -41,11 +41,8 @@ Bots usually start guilds at a volume below 100, but Opus passthrough only appli
 scaling and encoding on its own, there is **one** variant per stream and volume level: decode, amplify and encode once, then
 pass through to all guilds with that level.
 
-Levels are quantized in 0.5 dB steps (inaudible), so volumes like 50 and 51 share a variant. Beyond that, a volume within
-`VOLUME_MERGE_DB` (default 1 dB) of a variant that already runs shares it: with `VOLUME_MERGE_DB=2` guilds on 20 % and on
-25 % (about 2 dB apart) get one encoding together, at the volume of whichever started first. A guild that changes its
-volume never stays on the variant it leaves, so every change is audible. A volume change silently switches the player
-to the matching variant without a track-end event. Disable with `VOLUME_VARIANTS=false`.
+Levels are quantized in 0.5 dB steps (inaudible), so volumes like 50 and 51 share a variant. A volume change silently
+switches the player to the matching variant without a track-end event. Disable with `VOLUME_VARIANTS=false`.
 
 For a converted stream (MP3, AAC, FLAC) the converter hands its decoded audio straight to every variant, so a variant only
 encodes: no second decoding, and the sound goes through lossy encoding only once. The base stream itself is only encoded

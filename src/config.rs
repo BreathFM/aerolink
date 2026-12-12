@@ -20,8 +20,6 @@ pub struct Config {
     pub volume_variants: bool,
     /// Volume variants per stream at most; further volumes share the nearest one.
     pub max_variants_per_stream: usize,
-    /// A volume this close (dB) to a running variant shares it instead of starting its own.
-    pub volume_merge_db: f32,
     /// Audio dropped right after connecting (Icecast sends a burst of already played data).
     pub stream_warmup: Duration,
     /// Upper limit of buffered audio per subscriber; beyond it playback skips to the live position.
@@ -50,11 +48,6 @@ fn positive(name: &str, default: u64) -> Result<u64, String> {
 }
 
 impl Config {
-    /// `volume_merge_db` in variant steps (0.5 dB each).
-    pub fn volume_merge_steps(&self) -> i32 {
-        (self.volume_merge_db / 0.5).round() as i32
-    }
-
     pub fn from_env() -> Result<Self, String> {
         let password = env::var("NODE_PASSWORD").unwrap_or_default();
         if password.trim().is_empty() {
@@ -74,10 +67,6 @@ impl Config {
             shared_transcode: var("SHARED_TRANSCODE", true)?,
             volume_variants: var("VOLUME_VARIANTS", true)?,
             max_variants_per_stream: var("MAX_VARIANTS_PER_STREAM", 16)?,
-            volume_merge_db: match var("VOLUME_MERGE_DB", 1.0f32)? {
-                db if (0.0..=6.0).contains(&db) => db,
-                db => return Err(format!("VOLUME_MERGE_DB must be between 0 and 6, got {db}")),
-            },
             stream_warmup: Duration::from_millis(var("STREAM_WARMUP_MS", 0)?),
             max_latency: Duration::from_millis(var("MAX_LATENCY_MS", 6000)?),
             stream_cushion: Duration::from_millis(var("STREAM_CUSHION_MS", 2000)?),
