@@ -17,13 +17,11 @@ use tracing::{debug, warn};
 use opus2::{Application, Bitrate, Channels, Encoder};
 use rubato::{FftFixedInOut, Resampler};
 use symphonia::core::{
-    audio::SampleBuffer,
-    codecs::DecoderOptions,
+    codecs::{audio::AudioDecoderOptions, CodecParameters},
     errors::Error as SymphoniaError,
-    formats::FormatOptions,
+    formats::{probe::Hint, FormatOptions, FormatReader, TrackType},
     io::{MediaSource, MediaSourceStream},
     meta::MetadataOptions,
-    probe::Hint,
 };
 
 const TARGET_RATE: u32 = 48_000;
@@ -361,6 +359,14 @@ fn limit(sample: f32) -> f32 {
     }
 }
 
+/// Detects the container of a live source and opens a reader for it.
+fn open(source: impl MediaSource + 'static) -> Result<Box<dyn FormatReader>, String> {
+    let source = MediaSourceStream::new(Box::new(source), Default::default());
+    symphonia::default::get_probe()
+        .probe(&Hint::new(), source, FormatOptions::default(), MetadataOptions::default())
+        .map_err(|e| format!("Format not recognized: {e}"))
+}
+
 /// Reads an MP3/AAC/FLAC stream from `rx`, converts it and hands every finished Ogg page to `emit`.
 /// `emit` returns `false` if nobody is listening anymore; the conversion then ends.
 /// Runs blocking and belongs on its own thread.
@@ -371,24 +377,24 @@ pub fn run(
     mut emit: impl FnMut(Bytes) -> bool,
 ) -> Result<(), String> {
     let arrived = Arc::new(Mutex::new(None));
-    let reader = ChannelReader { rx, current: Bytes::new(), arrived: arrived.clone() };
-    let source = MediaSourceStream::new(Box::new(reader), Default::default());
-    let probed = symphonia::default::get_probe()
-        .format(&Hint::new(), source, &FormatOptions::default(), &MetadataOptions::default())
-        .map_err(|e| format!("Format not recognized: {e}"))?;
-    let mut format = probed.format;
-    let track = format.default_track().ok_or("no audio track")?.clone();
+    let mut format = open(ChannelReader { rx, current: Bytes::new(), arrived: arrived.clone() })?;
+    let track = format.first_track(TrackType::Audio).ok_or("no audio track")?;
+    let track_id = track.id;
+    let Some(CodecParameters::Audio(params)) = track.codec_params.clone() else {
+        return Err("Codec not supported: no audio codec parameters".into());
+    };
     let mut decoder = symphonia::default::get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
+        .make_audio_decoder(&params, &AudioDecoderOptions::default())
         .map_err(|e| format!("Codec not supported: {e}"))?;
 
     let Some(mut pipeline) = Pipeline::new(&settings, 1.0, &mut emit)? else { return Ok(()) };
-    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    let mut samples: Vec<f32> = Vec::new();
     let mut errors = 0u32;
 
     loop {
         let packet = match format.next_packet() {
-            Ok(p) => p,
+            Ok(Some(p)) => p,
+            Ok(None) => return Ok(()),
             Err(SymphoniaError::IoError(e)) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(SymphoniaError::ResetRequired) => return Err("Format changed".into()),
             // The demuxer resyncs on the next frame header; a broken frame must not end the whole stream
@@ -401,7 +407,7 @@ pub fn run(
             }
             Err(e) => return Err(format!("Read error: {e}")),
         };
-        if packet.track_id() != track.id {
+        if packet.track_id != track_id {
             continue;
         }
 
@@ -419,8 +425,8 @@ pub fn run(
         };
         errors = 0;
 
-        let spec = *decoded.spec();
-        let channels = spec.channels.count();
+        let spec = decoded.spec().clone();
+        let channels = spec.channels().count();
         if channels == 0 {
             continue;
         }
@@ -428,16 +434,12 @@ pub fn run(
         if let Some(catch_up) = catch_up.as_mut() {
             let lag = arrived.lock().map_or(Duration::ZERO, |at| at.elapsed());
             // Decoded anyway so the decoder state stays valid; the audio is simply not passed on.
-            if catch_up.skip(lag, decoded.frames() as f64 / spec.rate.max(1) as f64) {
+            if catch_up.skip(lag, decoded.frames() as f64 / spec.rate().max(1) as f64) {
                 continue;
             }
         }
-        let buf = sample_buf.get_or_insert_with(|| SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
-        if (buf.capacity() as u64) < decoded.frames() as u64 * channels as u64 {
-            *buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
-        }
-        buf.copy_interleaved_ref(decoded);
-        if !pipeline.push(buf.samples(), channels, spec.rate, &mut emit)? {
+        decoded.copy_to_vec_interleaved(&mut samples);
+        if !pipeline.push(&samples, channels, spec.rate(), &mut emit)? {
             return Ok(());
         }
     }
@@ -451,12 +453,8 @@ pub fn run_opus_gain(
     gain: f32,
     mut emit: impl FnMut(Bytes) -> bool,
 ) -> Result<(), String> {
-    let source = MediaSourceStream::new(Box::new(source), Default::default());
-    let probed = symphonia::default::get_probe()
-        .format(&Hint::new(), source, &FormatOptions::default(), &MetadataOptions::default())
-        .map_err(|e| format!("Format not recognized: {e}"))?;
-    let mut format = probed.format;
-    let track_id = format.default_track().ok_or("no audio track")?.id;
+    let mut format = open(source)?;
+    let track_id = format.first_track(TrackType::Audio).ok_or("no audio track")?.id;
 
     let mut decoder = opus2::Decoder::new(TARGET_RATE, Channels::Stereo).map_err(|e| e.to_string())?;
     let Some(mut pipeline) = Pipeline::new(&settings, gain, &mut emit)? else { return Ok(()) };
@@ -465,15 +463,16 @@ pub fn run_opus_gain(
 
     loop {
         let packet = match format.next_packet() {
-            Ok(p) => p,
+            Ok(Some(p)) => p,
+            Ok(None) => return Ok(()),
             Err(SymphoniaError::IoError(e)) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(SymphoniaError::ResetRequired) => return Err("Format changed".into()),
             Err(e) => return Err(format!("Read error: {e}")),
         };
-        if packet.track_id() != track_id {
+        if packet.track_id != track_id {
             continue;
         }
-        let frames = match decoder.decode_float(packet.buf(), &mut pcm, false) {
+        let frames = match decoder.decode_float(&packet.data, &mut pcm, false) {
             Ok(n) => n,
             // Broken packet: let the decoder conceal the loss (20 ms) instead of leaving a gap in the timeline
             Err(_) => match decoder.decode_float(&[], &mut pcm[..FRAME_SAMPLES * 2], false) {
@@ -601,6 +600,96 @@ mod tests {
         let stored = u32::from_le_bytes(check[22..26].try_into().unwrap());
         check[22..26].fill(0);
         assert_eq!(crate::hub::ogg_crc(&check), stored);
+    }
+
+    /// 16-bit stereo WAV with a 440 Hz tone.
+    fn sine_wav(rate: u32, seconds: u32) -> Vec<u8> {
+        let frames = rate * seconds;
+        let mut pcm = Vec::with_capacity(frames as usize * 4);
+        for i in 0..frames {
+            let sample = ((i as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin() * 8_000.0) as i16;
+            pcm.extend_from_slice(&sample.to_le_bytes());
+            pcm.extend_from_slice(&sample.to_le_bytes());
+        }
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&pcm);
+        wav
+    }
+
+    /// In-memory source for the variant path.
+    struct Memory(std::io::Cursor<Vec<u8>>);
+
+    impl Read for Memory {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    impl Seek for Memory {
+        fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "live"))
+        }
+    }
+
+    impl MediaSource for Memory {
+        fn is_seekable(&self) -> bool {
+            false
+        }
+
+        fn byte_len(&self) -> Option<u64> {
+            None
+        }
+    }
+
+    #[test]
+    fn converts_a_stream_and_a_volume_variant_end_to_end() {
+        let (tx, rx) = flume::bounded(1024);
+        for chunk in sine_wav(44_100, 2).chunks(4096) {
+            tx.send((Bytes::copy_from_slice(chunk), Instant::now())).unwrap();
+        }
+        drop(tx);
+
+        let settings = || Settings { bitrate: 128_000, complexity: 5 };
+        let mut ogg = Vec::new();
+        let mut pages = 0;
+        run(rx, settings(), None, |page| {
+            ogg.extend_from_slice(&page);
+            pages += 1;
+            true
+        })
+        .unwrap();
+        // 2 header pages and one page per 20 ms; the resampler keeps back less than one chunk
+        assert!((95..=102).contains(&pages), "{pages} pages");
+
+        // The result feeds a volume variant: decode, -6 dB, encode again
+        let mut variant_pages = 0;
+        let mut loudest = 0f32;
+        let mut decoder = opus2::Decoder::new(TARGET_RATE, Channels::Stereo).unwrap();
+        let mut pcm = vec![0f32; 5760 * 2];
+        run_opus_gain(Memory(std::io::Cursor::new(ogg)), settings(), gain_for_step(-12), |page| {
+            variant_pages += 1;
+            let payload = &page[27 + page[26] as usize..];
+            if variant_pages > 2 {
+                let n = decoder.decode_float(payload, &mut pcm, false).unwrap();
+                loudest = pcm[..n * 2].iter().fold(loudest, |m, s| m.max(s.abs()));
+            }
+            true
+        })
+        .unwrap();
+        assert!(variant_pages + 2 >= pages, "variant lost audio: {variant_pages} of {pages} pages");
+        // The tone peaks at 8000 / 32768 = 0.24; at -6 dB about 0.12
+        assert!((0.09..0.16).contains(&loudest), "peak {loudest}");
     }
 
     /// Benchmark: `TEST_MP3=/path/file.mp3 cargo test --release bench_transcode -- --ignored --nocapture`

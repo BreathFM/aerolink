@@ -444,6 +444,18 @@ impl MediaSource for StreamSource {
     }
 }
 
+/// Songbird is still built on symphonia 0.5 and reads the players' streams through its version of the trait; the node's
+/// own converters use the current one above.
+impl songbird::input::core::io::MediaSource for StreamSource {
+    fn is_seekable(&self) -> bool {
+        false
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        None
+    }
+}
+
 /// Watches whether the upstream still delivers data (independent of the reading half).
 pub struct Monitor {
     last_data_ms: Arc<AtomicU64>,
@@ -1667,7 +1679,7 @@ mod tests {
     #[ignore]
     async fn late_joiner_parses_live_stream() {
         use songbird::input::{codecs::{get_codec_registry, get_probe}, AudioStream, Input, LiveInput};
-        use symphonia::core::codecs::CODEC_TYPE_OPUS;
+        use songbird::input::core::codecs::CODEC_TYPE_OPUS;
 
         let url = std::env::var("TEST_STREAM_URL").expect("TEST_STREAM_URL setzen");
         let cfg = Arc::new(Config {
