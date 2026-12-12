@@ -11,7 +11,7 @@ not parse (or an interval of `0`) stops the node at startup with an error instea
 | `STATS_INTERVAL_SECONDS` | `60` | Interval of `stats` messages |
 | `TRACK_STUCK_THRESHOLD_MS` | `10000` | Silence from upstream before `TrackStuckEvent` is sent |
 | `OPUS_BITRATE` | `128000` | Bitrate when re-encoding is needed (also for the MP3→Opus conversion) |
-| `STREAM_CUSHION_MS` | `500` | Fixed lead of node-generated streams against source jitter; `0` = no buffer |
+| `STREAM_CUSHION_MS` | `2000` | Fixed lead of node-generated streams against source jitter: stalls up to this long stay inaudible, at a constant delay of the same length; `0` = no buffer |
 | `OPUS_COMPLEXITY` | `7` | Opus encoder complexity 0–10; higher costs CPU, barely audible improvement above about 6 |
 | `IDLE_INGEST_TIMEOUT_SECONDS` | `15` | Close the upstream connection when nobody listens anymore |
 | `VOLUME_VARIANTS` | `true` | Amplify and encode once per volume level and distribute via passthrough |
