@@ -265,11 +265,16 @@ pub struct StreamSource {
     count_underruns: bool,
     /// Whether audio has arrived yet. Waiting for the first audio page after joining is startup, not a dropout.
     playing: bool,
-    /// For a player on Ogg Opus: it is fed silence instead of waiting (see [`Feed`]).
+    /// For an Ogg stream: keeps the page numbering continuous, and for a player inserts silence (see [`Feed`]).
     feed: Option<Feed>,
+    /// A player: once playing it never waits but gets silence (see [`Feed`]). Internal readers wait for the next page.
+    never_wait: bool,
 }
 
-/// How a player reads Ogg Opus pages.
+/// How a reader gets Ogg Opus pages.
+///
+/// Every reader joins a running stream: after the two header pages it gets the current audio page, whose number is far
+/// ahead. The pages are therefore numbered per reader, so the demuxer sees no gap from the first page on.
 ///
 /// Songbird reads every player of a mixer thread (up to 16 guilds) on that same thread. A player that waits for a late
 /// page therefore holds up all the others, on other stations too. Once playing, a player never waits: when its reserve
@@ -282,8 +287,7 @@ struct Feed {
     /// Sequence number and granule position of the last page handed out.
     last_seq: u32,
     last_granule: u64,
-    /// Added to the incoming pages: pages of silence inserted minus pages dropped, and their samples.
-    seq_shift: u32,
+    /// Added to the granule positions of incoming pages: samples of silence inserted minus samples dropped.
     granule_shift: i64,
     /// Waiting for the reserve to fill again (startup or after a gap); silence goes out meanwhile.
     filling: bool,
@@ -291,19 +295,21 @@ struct Feed {
 }
 
 impl Feed {
-    /// Applies the shifts to an incoming page and remembers where the stream stands.
+    /// Numbers an incoming page right after the last one, applies the granule shift and remembers where the stream
+    /// stands.
     fn pass(&mut self, data: Bytes) -> Bytes {
         if data.len() < 27 || &data[..4] != b"OggS" {
             return data;
         }
         let serial = u32::from_le_bytes(data[14..18].try_into().expect("4 bytes"));
-        if data[5] & 0x02 != 0 || serial != self.serial {
+        let original = u32::from_le_bytes(data[18..22].try_into().expect("4 bytes"));
+        let new_stream = data[5] & 0x02 != 0 || serial != self.serial;
+        if new_stream {
             // A new logical stream starts its own numbering
             self.serial = serial;
-            self.seq_shift = 0;
             self.granule_shift = 0;
         }
-        let seq = u32::from_le_bytes(data[18..22].try_into().expect("4 bytes")).wrapping_add(self.seq_shift);
+        let seq = if new_stream { original } else { self.last_seq.wrapping_add(1) };
         let granule = u64::from_le_bytes(data[6..14].try_into().expect("8 bytes"));
         let shifted =
             if granule == u64::MAX || granule == 0 { granule } else { granule.wrapping_add_signed(self.granule_shift) };
@@ -311,7 +317,7 @@ impl Feed {
         if granule != u64::MAX && granule != 0 {
             self.last_granule = shifted;
         }
-        if self.seq_shift == 0 && self.granule_shift == 0 {
+        if seq == original && self.granule_shift == 0 {
             return data;
         }
         let mut page = data.to_vec();
@@ -327,7 +333,6 @@ impl Feed {
     fn silence(&mut self) -> Bytes {
         self.last_seq = self.last_seq.wrapping_add(1);
         self.last_granule += 960;
-        self.seq_shift = self.seq_shift.wrapping_add(1);
         self.granule_shift += 960;
         let mut page = b"OggS".to_vec();
         page.extend_from_slice(&[0, 0]);
@@ -342,9 +347,8 @@ impl Feed {
         Bytes::from(page)
     }
 
-    /// An audio page is left out: the following pages close the gap in numbering and time.
+    /// An audio page is left out: the following pages close the gap in time (the numbering continues anyway).
     fn dropped(&mut self, samples: u64) {
-        self.seq_shift = self.seq_shift.wrapping_sub(1);
         self.granule_shift -= samples as i64;
     }
 }
@@ -444,7 +448,7 @@ impl StreamSource {
                     Some(feed) => feed.pass(chunk.data),
                     None => chunk.data,
                 };
-                if first_audio && self.feed.is_some() {
+                if first_audio && self.never_wait {
                     // Startup (Songbird prepares the track on its own thread): build the reserve before playing
                     let deadline = Instant::now() + Duration::from_secs(2);
                     while self.queued.load(Ordering::Relaxed) < PLAYER_PREBUFFER && Instant::now() < deadline {
@@ -467,7 +471,7 @@ impl Read for StreamSource {
             return Ok(0);
         }
         if self.current.is_empty() {
-            if self.feed.is_some() && self.playing {
+            if self.never_wait && self.playing {
                 match self.next_page() {
                     Some(page) => self.current = page,
                     None => return Ok(0),
@@ -696,7 +700,8 @@ impl StreamHub {
                         diagnostics: self.diagnostics.clone(),
                         count_underruns: player,
                         playing: false,
-                        feed: (player && ogg).then(Feed::default),
+                        feed: ogg.then(Feed::default),
+                        never_wait: player && ogg,
                     },
                     monitor: Monitor { last_data_ms: shared.last_data_ms.clone(), epoch: shared.epoch },
                 });
@@ -1646,6 +1651,7 @@ mod tests {
             count_underruns: true,
             playing: true,
             feed: None,
+            never_wait: false,
         };
 
         let mut buf = [0u8; 16];
@@ -1675,6 +1681,7 @@ mod tests {
             count_underruns: true,
             playing: true,
             feed: None,
+            never_wait: false,
         };
         let mut buf = [0u8; 8];
         for _ in 0..1000 {
@@ -1699,6 +1706,7 @@ mod tests {
             count_underruns: true,
             playing: true,
             feed: Some(Feed::default()),
+            never_wait: true,
         };
         (sub, src)
     }
@@ -1742,6 +1750,22 @@ mod tests {
         );
         assert_eq!(read_page(&mut src), (10, 11 * 960, b"music".to_vec()));
         assert_eq!(src.diagnostics.underruns.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_late_joiner_gets_its_pages_numbered_without_a_gap() {
+        let (mut sub, mut src) = player();
+        src.playing = false;
+        assert!(sub.push(Bytes::from(page(0, 0, 0x02, b"OpusHead")), 0));
+        assert!(sub.push(Bytes::from(page(1, 0, 0, b"OpusTags")), 0));
+        // The stream has been running for a while: the next audio page is number 500
+        for i in 0..6u32 {
+            assert!(sub.push(Bytes::from(page(500 + i, (5000 + i as u64) * 960, 0, b"music")), 960));
+        }
+        assert_eq!(read_page(&mut src).0, 0);
+        assert_eq!(read_page(&mut src).0, 1);
+        assert_eq!(read_page(&mut src), (2, 5000 * 960, b"music".to_vec()), "audio follows the headers directly");
+        assert_eq!(read_page(&mut src), (3, 5001 * 960, b"music".to_vec()));
     }
 
     #[test]
@@ -2054,4 +2078,5 @@ mod tests {
         std::fs::write(&path, &out).unwrap();
         println!("{} bytes written; skipped: {} ms, dropouts: {} ({} ms)", out.len(), hub.diagnostics.skipped_ms.load(Ordering::Relaxed), hub.diagnostics.underruns.load(Ordering::Relaxed), hub.diagnostics.underrun_ms.load(Ordering::Relaxed));
     }
+
 }
