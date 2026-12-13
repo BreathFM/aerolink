@@ -31,5 +31,5 @@ curl -H "Authorization: $NODE_PASSWORD" http://aerolink:2333/v4/diagnostics    #
 | `Host could not be resolved` or a blocked host when loading a stream | The SSRF protection rejects hosts that resolve to private addresses. Add the host to `ALLOWED_HOSTS`. |
 | Client gets `401` | The `Authorization` header or client password does not match `NODE_PASSWORD`. |
 | New players land on another node | The node is in drain mode (`/v4/health` returns `503`); call `POST /v4/admin/undrain`. |
-| Short audible gaps | Check `GET /v4/diagnostics`. The source is probably delivering irregularly; raise `STREAM_CUSHION_MS`. |
-| Audio runs behind after a stall | Lower `MAX_LATENCY_MS` so playback jumps back to the live position sooner. |
+| Short audible gaps | Check `GET /v4/diagnostics` and the log for `Source stalled`. Stalls longer than `STREAM_CUSHION_MS` are audible; raise it (up to about 6000). `Player had no audio` without a stalled source points to a CPU at its limit. |
+| Audio runs too far behind live | Lower `STREAM_CUSHION_MS` (and `MAX_LATENCY_MS`); this makes longer source stalls audible. |

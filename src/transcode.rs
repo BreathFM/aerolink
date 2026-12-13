@@ -7,21 +7,25 @@
 
 use std::{
     io::{self, Read, Seek, SeekFrom},
-    sync::{atomic::Ordering, Arc},
-    time::{Duration, Instant},
+    sync::Arc,
+    time::Duration,
 };
 
 use bytes::{Buf, Bytes};
 use parking_lot::Mutex;
-use tracing::{debug, warn};
+use tracing::debug;
 use opus2::{Application, Bitrate, Channels, Encoder};
 use rubato::{FftFixedInOut, Resampler};
 use symphonia::core::{
-    codecs::{audio::AudioDecoderOptions, CodecParameters},
+    codecs::{
+        audio::{AudioDecoder, AudioDecoderOptions},
+        CodecParameters,
+    },
     errors::Error as SymphoniaError,
     formats::{probe::Hint, FormatOptions, FormatReader, TrackType},
     io::{MediaSource, MediaSourceStream},
     meta::MetadataOptions,
+    packet::Packet,
 };
 
 const TARGET_RATE: u32 = 48_000;
@@ -34,26 +38,17 @@ const READ_TIMEOUT: Duration = Duration::from_secs(20);
 /// connection problems; a long run means the data is not what the decoder expects.
 const MAX_CONSECUTIVE_ERRORS: u32 = 250;
 
-/// A chunk of upstream data with the time it arrived at the node.
-pub type Feed = (Bytes, Instant);
-
 /// Blocking reader over the data chunks delivered by the ingest.
 struct ChannelReader {
-    rx: flume::Receiver<Feed>,
+    rx: flume::Receiver<Bytes>,
     current: Bytes,
-    /// Arrival time of the chunk being read. The decoder reads at most one chunk ahead, so this is close to the
-    /// arrival time of the audio being decoded.
-    arrived: Arc<Mutex<Option<Instant>>>,
 }
 
 impl Read for ChannelReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         while self.current.is_empty() {
             match self.rx.recv_timeout(READ_TIMEOUT) {
-                Ok((chunk, arrived)) => {
-                    self.current = chunk;
-                    *self.arrived.lock() = Some(arrived);
-                }
+                Ok(chunk) => self.current = chunk,
                 Err(flume::RecvTimeoutError::Disconnected) => return Ok(0),
                 Err(flume::RecvTimeoutError::Timeout) => {
                     return Err(io::Error::new(io::ErrorKind::TimedOut, "no data from the upstream"))
@@ -144,67 +139,6 @@ pub struct Settings {
     pub bitrate: i32,
     /// Opus complexity 0-10; above about 6 CPU usage rises noticeably while the sound barely improves.
     pub complexity: i32,
-}
-
-/// Keeps a paced conversion at the live position.
-///
-/// The pacer emits audio in real time and, after a late source page (network hiccup), shifts its schedule by the delay
-/// instead of dropping anything. The source usually sends the missing audio afterwards in one burst, and from then on
-/// that audio waits in front of the converter: in its input channel and, once that is full, in the TCP buffers and on
-/// the stream server, where no latency limit sees it. Every hiccup adds its length for good; over hours that adds up to
-/// minutes.
-///
-/// This measures how long the audio being decoded has waited since it arrived. When the pacer has added delay (`debt`)
-/// and that delay shows up as backlog, exactly that much decoded audio is dropped, right after the dropout that caused
-/// it, so the jump falls into a gap that is audible anyway. Playback speed never changes. `max_lag` is the safety net
-/// for backlog the pacer did not cause (a source whose clock runs slightly fast).
-pub struct CatchUp {
-    max_lag: Duration,
-    /// Normal wait in front of the pacer (its cushion).
-    cushion: Duration,
-    debt: Arc<crate::hub::Debt>,
-    diagnostics: Arc<crate::hub::Diagnostics>,
-    /// Audio dropped in the current catch-up, in seconds, and whether `max_lag` started it; `Some` while catching up.
-    skipping: Option<(f64, bool)>,
-}
-
-/// Backlog beyond the cushion that counts as real (the gaps between upstream chunks cause some on their own).
-const LAG_TOLERANCE: Duration = Duration::from_millis(750);
-/// While catching up, stop this close to the cushion.
-const LAG_TARGET: Duration = Duration::from_millis(250);
-
-impl CatchUp {
-    pub fn new(
-        max_lag: Duration,
-        cushion: Duration,
-        debt: Arc<crate::hub::Debt>,
-        diagnostics: Arc<crate::hub::Diagnostics>,
-    ) -> Self {
-        Self { max_lag, cushion, debt, diagnostics, skipping: None }
-    }
-
-    /// Whether to drop `seconds` of decoded audio whose data arrived `lag` ago.
-    fn skip(&mut self, lag: Duration, seconds: f64) -> bool {
-        if self.skipping.is_none() {
-            if lag > self.max_lag {
-                self.skipping = Some((0.0, true));
-            } else if self.debt.outstanding() >= crate::hub::MIN_DEBT && lag > self.cushion + LAG_TOLERANCE {
-                self.skipping = Some((0.0, false));
-            }
-        }
-        let Some((skipped, hard)) = self.skipping else { return false };
-        let owed = hard || !self.debt.outstanding().is_zero();
-        if owed && lag > self.cushion + LAG_TARGET {
-            self.skipping = Some((skipped + seconds, hard));
-            self.debt.pay(Duration::from_secs_f64(seconds));
-            return true;
-        }
-        let ms = (skipped * 1000.0) as u64;
-        self.skipping = None;
-        self.diagnostics.skipped_ms.fetch_add(ms, Ordering::Relaxed);
-        warn!("Playback had fallen behind the live position after upstream stalls: skipped {ms} ms of audio to catch up");
-        false
-    }
 }
 
 /// Front half: PCM (any rate, any channel count) -> 48 kHz stereo frames of 20 ms, interleaved.
@@ -388,8 +322,6 @@ impl Taps {
 
 /// Where the converter delivers the base stream.
 pub trait Output {
-    /// Called once per 20 ms frame right before it goes out; a paced output blocks here until the frame is due.
-    fn pace(&mut self) {}
     /// Whether anyone reads the base stream itself. If not, its encoding pauses (volume variants still get the audio).
     fn wanted(&self) -> bool {
         true
@@ -444,112 +376,192 @@ fn open(source: impl MediaSource + 'static) -> Result<Box<dyn FormatReader>, Str
         .map_err(|e| format!("Format not recognized: {e}"))
 }
 
-/// Reads an MP3/AAC/FLAC stream from `rx`, converts it and hands every finished Ogg page to `emit`.
-/// `emit` returns `false` if nobody is listening anymore; the conversion then ends.
-/// Runs blocking and belongs on its own thread.
-/// `taps` receive every converted frame for their volume variants.
-pub fn run(
-    rx: flume::Receiver<Feed>,
-    settings: Settings,
-    mut catch_up: Option<CatchUp>,
-    taps: Option<&Taps>,
-    mut out: impl Output,
-) -> Result<(), String> {
-    let arrived = Arc::new(Mutex::new(None));
-    let mut format = open(ChannelReader { rx, current: Bytes::new(), arrived: arrived.clone() })?;
-    let track = format.first_track(TrackType::Audio).ok_or("no audio track")?;
-    let track_id = track.id;
-    let Some(CodecParameters::Audio(params)) = track.codec_params.clone() else {
-        return Err("Codec not supported: no audio codec parameters".into());
-    };
-    let mut decoder = symphonia::default::get_codecs()
-        .make_audio_decoder(&params, &AudioDecoderOptions::default())
-        .map_err(|e| format!("Codec not supported: {e}"))?;
-
-    let Some(mut base) = OpusOut::new(&settings, 1.0, &mut |page| out.emit(page))? else { return Ok(()) };
-    let mut frames = Frames::new();
-    // The base stream is encoded until it has delivered audio (that makes it ready), then only while someone reads it
-    let mut base_started = false;
-    let mut base_paused = false;
-    let mut samples: Vec<f32> = Vec::new();
-    let mut errors = 0u32;
-
+/// Reads the next packet of the stream; `None` at its end. Single broken frames are skipped.
+fn read_packet(format: &mut Box<dyn FormatReader>, errors: &mut u32) -> Result<Option<Packet>, String> {
     loop {
-        let packet = match format.next_packet() {
-            Ok(Some(p)) => p,
-            Ok(None) => return Ok(()),
-            Err(SymphoniaError::IoError(e)) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
-            Err(SymphoniaError::ResetRequired) => return Err("Format changed".into()),
+        return match format.next_packet() {
+            Ok(Some(p)) => Ok(Some(p)),
+            Ok(None) => Ok(None),
+            Err(SymphoniaError::IoError(e)) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+            Err(SymphoniaError::ResetRequired) => Err("Format changed".into()),
             // The demuxer resyncs on the next frame header; a broken frame must not end the whole stream
             Err(SymphoniaError::DecodeError(e)) => {
-                errors += 1;
-                if errors > MAX_CONSECUTIVE_ERRORS {
+                *errors += 1;
+                if *errors > MAX_CONSECUTIVE_ERRORS {
                     return Err(format!("Too many broken frames in a row: {e}"));
                 }
                 continue;
             }
-            Err(e) => return Err(format!("Read error: {e}")),
+            Err(e) => Err(format!("Read error: {e}")),
         };
-        if packet.track_id != track_id {
-            continue;
-        }
+    }
+}
 
-        let decoded = match decoder.decode(&packet) {
+/// Decodes packets and hands the converted frames to the base stream and the volume variants.
+struct Converter<'a, O: Output> {
+    decoder: Box<dyn AudioDecoder>,
+    frames: Frames,
+    base: OpusOut,
+    /// The base stream is encoded until it has delivered audio (that makes it ready), then only while someone reads it
+    base_started: bool,
+    base_paused: bool,
+    samples: Vec<f32>,
+    errors: u32,
+    taps: Option<&'a Taps>,
+    out: O,
+}
+
+impl<O: Output> Converter<'_, O> {
+    /// Decodes a packet; `play` = pass the audio on. Dropped packets are decoded too, so the decoder keeps its state.
+    /// `false` = nobody is listening anymore.
+    fn packet(&mut self, packet: &Packet, play: bool) -> Result<bool, String> {
+        let decoded = match self.decoder.decode(packet) {
             Ok(d) => d,
             // Skip individual broken frames (happens on live streams after connection problems)
             Err(SymphoniaError::DecodeError(e)) => {
-                errors += 1;
-                if errors > MAX_CONSECUTIVE_ERRORS {
+                self.errors += 1;
+                if self.errors > MAX_CONSECUTIVE_ERRORS {
                     return Err(format!("Too many broken frames in a row: {e}"));
                 }
-                continue;
+                return Ok(true);
             }
             Err(e) => return Err(format!("Decode error: {e}")),
         };
-        errors = 0;
-
+        self.errors = 0;
         let spec = decoded.spec().clone();
         let channels = spec.channels().count();
-        if channels == 0 {
-            continue;
+        if channels == 0 || !play {
+            return Ok(true);
         }
-
-        if let Some(catch_up) = catch_up.as_mut() {
-            let lag = arrived.lock().map_or(Duration::ZERO, |at| at.elapsed());
-            // Decoded anyway so the decoder state stays valid; the audio is simply not passed on.
-            if catch_up.skip(lag, decoded.frames() as f64 / spec.rate().max(1) as f64) {
-                continue;
-            }
-        }
-        decoded.copy_to_vec_interleaved(&mut samples);
-        let go_on = frames.push(&samples, channels, spec.rate(), |frame| {
-            // Encode first, then wait: the page goes out on time however long encoding took
-            let page = if !base_started || out.wanted() {
-                if base_paused {
-                    base.reset();
-                    base_paused = false;
-                }
-                Some(base.encode(frame)?)
-            } else {
-                base_paused = true;
-                None
-            };
-            out.pace();
+        decoded.copy_to_vec_interleaved(&mut self.samples);
+        let Self { frames, base, base_started, base_paused, samples, taps, out, .. } = self;
+        frames.push(samples, channels, spec.rate(), |frame| {
             if let Some(taps) = taps {
                 taps.send(frame);
             }
-            match page {
-                Some(page) => {
-                    base_started = true;
-                    Ok(out.emit(page))
-                }
-                None => Ok(true),
+            if *base_started && !out.wanted() {
+                *base_paused = true;
+                return Ok(true);
             }
-        })?;
-        if !go_on {
-            return Ok(());
-        }
+            if *base_paused {
+                base.reset();
+                *base_paused = false;
+            }
+            *base_started = true;
+            Ok(out.emit(base.encode(frame)?))
+        })
     }
+}
+
+/// How a converted stream is paced: `None` converts as fast as the input arrives (tests, files).
+pub struct Pacing {
+    pub limits: crate::playout::Limits,
+    pub diagnostics: Arc<crate::hub::Diagnostics>,
+    pub label: String,
+}
+
+/// Reads an MP3/AAC/FLAC stream from `rx`, converts it and hands every finished Ogg page to `out` and every frame to
+/// `taps` (volume variants). With `pacing` the audio goes out in real time at a steady distance to the live position:
+/// the compressed packets wait in a [`crate::playout::Playout`] (a few KB per second of audio), and each one is decoded
+/// and encoded when it is due. `out` returns `false` if nobody is listening anymore; the conversion then ends.
+/// Runs blocking and belongs on its own thread.
+pub fn run(
+    rx: flume::Receiver<Bytes>,
+    settings: Settings,
+    pacing: Option<Pacing>,
+    taps: Option<&Taps>,
+    mut out: impl Output,
+) -> Result<(), String> {
+    let mut format = open(ChannelReader { rx, current: Bytes::new() })?;
+    let track = format.first_track(TrackType::Audio).ok_or("no audio track")?;
+    let track_id = track.id;
+    let time_base = track.time_base;
+    let Some(CodecParameters::Audio(params)) = track.codec_params.clone() else {
+        return Err("Codec not supported: no audio codec parameters".into());
+    };
+    let decoder = symphonia::default::get_codecs()
+        .make_audio_decoder(&params, &AudioDecoderOptions::default())
+        .map_err(|e| format!("Codec not supported: {e}"))?;
+    let Some(base) = OpusOut::new(&settings, 1.0, &mut |page| out.emit(page))? else {
+        return Ok(());
+    };
+    let mut converter = Converter {
+        decoder,
+        frames: Frames::new(),
+        base,
+        base_started: false,
+        base_paused: false,
+        samples: Vec::new(),
+        errors: 0,
+        taps,
+        out,
+    };
+    let mut read_errors = 0u32;
+
+    let Some(pacing) = pacing else {
+        while let Some(packet) = read_packet(&mut format, &mut read_errors)? {
+            if packet.track_id == track_id && !converter.packet(&packet, true)? {
+                return Ok(());
+            }
+        }
+        return Ok(());
+    };
+
+    // Length of a packet at 48 kHz, for the playout's clock
+    let rate = params.sample_rate.unwrap_or(44_100).max(1) as u64;
+    let length = move |packet: &Packet| -> u64 {
+        let dur = packet.dur.get();
+        match time_base {
+            Some(tb) => dur * tb.numer.get() as u64 * 48_000 / tb.denom.get() as u64,
+            None => dur * 48_000 / rate,
+        }
+    };
+
+    std::thread::scope(|scope| {
+        let (tx, packets) = flume::bounded::<(Packet, u64)>(8192);
+        // Reads ahead as far as the input goes, so the playout always sees what has arrived
+        let reader = scope.spawn(move || -> Result<(), String> {
+            // Packets without a length get the last known one (AAC/MP3 packets all have the same)
+            let mut last_len = 1152 * 48_000 / rate;
+            while let Some(packet) = read_packet(&mut format, &mut read_errors)? {
+                if packet.track_id != track_id {
+                    continue;
+                }
+                let len = match length(&packet) {
+                    0 => last_len,
+                    len => {
+                        last_len = len;
+                        len
+                    }
+                };
+                if tx.send((packet, len)).is_err() {
+                    break;
+                }
+            }
+            Ok(())
+        });
+
+        let mut playout = crate::playout::Playout::new(packets, pacing.limits, Some(pacing.diagnostics), pacing.label);
+        let mut result = Ok(());
+        while let Some(next) = playout.next() {
+            let (packet, play) = match next {
+                crate::playout::Next::Play(p) => (p, true),
+                crate::playout::Next::Drop(p) => (p, false),
+            };
+            match converter.packet(&packet, play) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        // Lets the reader stop at its next packet
+        drop(playout);
+        let read = reader.join().unwrap_or_else(|_| Err("reader thread panicked".into()));
+        result.and(read)
+    })
 }
 
 /// Volume variant: reads an Ogg Opus stream, applies `gain` and encodes again. This way all guilds with the same volume
@@ -564,7 +576,9 @@ pub fn run_opus_gain(
     let track_id = format.first_track(TrackType::Audio).ok_or("no audio track")?.id;
 
     let mut decoder = opus2::Decoder::new(TARGET_RATE, Channels::Stereo).map_err(|e| e.to_string())?;
-    let Some(mut encoder) = OpusOut::new(&settings, gain, &mut emit)? else { return Ok(()) };
+    let Some(mut encoder) = OpusOut::new(&settings, gain, &mut emit)? else {
+        return Ok(());
+    };
     let mut frames = Frames::new();
     // An Opus packet contains at most 120 ms
     let mut pcm = vec![0f32; 5760 * 2];
@@ -601,7 +615,9 @@ pub fn run_pcm_gain(
     gain: f32,
     mut emit: impl FnMut(Bytes) -> bool,
 ) -> Result<(), String> {
-    let Some(mut encoder) = OpusOut::new(&settings, gain, &mut emit)? else { return Ok(()) };
+    let Some(mut encoder) = OpusOut::new(&settings, gain, &mut emit)? else {
+        return Ok(());
+    };
     // Ends when the converter ends (it drops the sender)
     while let Ok(frame) = rx.recv() {
         if !emit(encoder.encode(&frame)?) {
@@ -628,6 +644,7 @@ pub fn gain_for_step(step: i32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn gain_steps_group_similar_volumes_and_keep_100_untouched() {
@@ -655,46 +672,6 @@ mod tests {
         }
         assert!(limit(1.5) > limit(1.2), "monotonic");
         assert_eq!(limit(f32::NAN), 0.0);
-    }
-
-    #[test]
-    fn catch_up_pays_back_the_pacer_debt_and_nothing_more() {
-        let diagnostics = Arc::new(crate::hub::Diagnostics::default());
-        let debt = Arc::new(crate::hub::Debt::default());
-        let mut catch_up = CatchUp::new(Duration::from_secs(6), Duration::from_millis(500), debt.clone(), diagnostics.clone());
-        let ms = Duration::from_millis;
-
-        // Normal wait and backlog without debt (e.g. the burst on connect): everything plays
-        assert!(!catch_up.skip(ms(700), 0.026));
-        assert!(!catch_up.skip(ms(4_000), 0.026));
-
-        // A 2 s hiccup made the pacer shift by 2 s, and the source sent the missing audio afterwards
-        debt.add(ms(2_000));
-        assert!(catch_up.skip(ms(2_600), 1.0));
-        assert!(catch_up.skip(ms(1_600), 1.0));
-        // Debt paid: the rest plays even though some backlog is left
-        assert!(!catch_up.skip(ms(1_000), 0.026));
-        assert_eq!(debt.outstanding(), Duration::ZERO);
-        assert_eq!(diagnostics.skipped_ms.load(Ordering::Relaxed), 2_000);
-
-        // Tiny debts from jitter are left alone
-        debt.add(ms(10));
-        assert!(!catch_up.skip(ms(2_000), 0.026));
-    }
-
-    #[test]
-    fn catch_up_safety_net_skips_from_max_lag_down_to_the_cushion() {
-        let diagnostics = Arc::new(crate::hub::Diagnostics::default());
-        let mut catch_up =
-            CatchUp::new(Duration::from_secs(6), Duration::from_millis(500), Arc::default(), diagnostics.clone());
-        let ms = Duration::from_millis;
-
-        assert!(catch_up.skip(ms(300_000), 1.0));
-        assert!(catch_up.skip(ms(5_000), 1.0));
-        assert!(catch_up.skip(ms(800), 0.5));
-        assert!(!catch_up.skip(ms(600), 0.026), "back at the live position");
-        assert_eq!(diagnostics.skipped_ms.load(Ordering::Relaxed), 2_500);
-        assert!(!catch_up.skip(ms(2_000), 0.026));
     }
 
     #[test]
@@ -781,7 +758,7 @@ mod tests {
     fn converts_a_stream_and_a_volume_variant_end_to_end() {
         let (tx, rx) = flume::bounded(1024);
         for chunk in sine_wav(44_100, 2).chunks(4096) {
-            tx.send((Bytes::copy_from_slice(chunk), Instant::now())).unwrap();
+            tx.send(Bytes::copy_from_slice(chunk)).unwrap();
         }
         drop(tx);
 
@@ -832,21 +809,19 @@ mod tests {
     fn variants_get_the_decoded_audio_and_an_unread_base_pauses() {
         let (tx, rx) = flume::bounded(1024);
         for chunk in sine_wav(44_100, 2).chunks(4096) {
-            tx.send((Bytes::copy_from_slice(chunk), Instant::now())).unwrap();
+            tx.send(Bytes::copy_from_slice(chunk)).unwrap();
         }
         drop(tx);
 
         /// A base stream nobody reads (all guilds are on variants), but that one player joins midway
         struct Base {
             pages: Arc<std::sync::atomic::AtomicUsize>,
-            paced: usize,
+            asked: std::cell::Cell<usize>,
         }
         impl Output for Base {
-            fn pace(&mut self) {
-                self.paced += 1;
-            }
             fn wanted(&self) -> bool {
-                (60..80).contains(&self.paced)
+                self.asked.set(self.asked.get() + 1);
+                (61..=80).contains(&self.asked.get())
             }
             fn emit(&mut self, _: Bytes) -> bool {
                 self.pages.fetch_add(1, Ordering::Relaxed);
@@ -858,7 +833,7 @@ mod tests {
         let (vtx, vrx) = flume::bounded(1024);
         taps.add(vtx);
         let settings = || Settings { bitrate: 64_000, complexity: 5 };
-        run(rx, settings(), None, Some(&taps), Base { pages: base_pages.clone(), paced: 0 }).unwrap();
+        run(rx, settings(), None, Some(&taps), Base { pages: base_pages.clone(), asked: Default::default() }).unwrap();
         drop(taps);
         // 2 headers, the first audio page (makes the stream ready) and the 20 frames while someone listened
         assert_eq!(base_pages.load(Ordering::Relaxed), 2 + 1 + 20);
@@ -890,7 +865,7 @@ mod tests {
         let data = Bytes::from(std::fs::read(path).unwrap());
         let (tx, rx) = flume::bounded(4096);
         for chunk in data.chunks(4096) {
-            tx.send((Bytes::copy_from_slice(chunk), Instant::now())).unwrap();
+            tx.send(Bytes::copy_from_slice(chunk)).unwrap();
         }
         drop(tx);
 

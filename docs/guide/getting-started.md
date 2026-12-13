@@ -6,7 +6,7 @@ aerolink is a single container. You need Docker (or Rust, if you prefer to build
 
 ```bash
 export NODE_PASSWORD=<random password>   # required, there is no default
-docker run -e NODE_PASSWORD -p 2333:2333 ghcr.io/breathfm/aerolink:latest
+docker run -e NODE_PASSWORD --ulimit rtprio=10 --ulimit nice=30 -p 2333:2333 ghcr.io/breathfm/aerolink:latest
 ```
 
 Check that it is up:
@@ -25,6 +25,9 @@ services:
     environment:
       NODE_PASSWORD: ${AEROLINK_PASSWORD:?set me}   # required, no default
       # ALLOWED_HOSTS: stream.example.com           # only if the stream host resolves internally
+    ulimits:
+      rtprio: 10   # lets the audio threads run with real-time priority (AUDIO_PRIORITY)
+      nice: 30     # fallback: nice -10 if real-time is not possible
     ports:
       - "2333:2333"
 ```
