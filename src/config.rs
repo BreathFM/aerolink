@@ -22,9 +22,9 @@ pub struct Config {
     pub max_variants_per_stream: usize,
     /// Audio dropped right after connecting (Icecast sends a burst of already played data).
     pub stream_warmup: Duration,
-    /// Upper limit of buffered audio per subscriber; beyond it playback skips to the live position.
+    /// Most audio a stream may hold back; beyond it the queue is cut back to `stream_cushion`.
     pub max_latency: Duration,
-    /// Fixed buffer for streams the node generates itself (variants, conversion): absorbs source irregularities.
+    /// Distance to the live position the node keeps every stream at; bridges source stalls up to this long.
     pub stream_cushion: Duration,
     /// Scheduling priority of the node's threads, so other busy programs do not delay the audio.
     pub audio_priority: crate::priority::AudioPriority,
@@ -70,8 +70,8 @@ impl Config {
             volume_variants: var("VOLUME_VARIANTS", true)?,
             max_variants_per_stream: var("MAX_VARIANTS_PER_STREAM", 16)?,
             stream_warmup: Duration::from_millis(var("STREAM_WARMUP_MS", 0)?),
-            max_latency: Duration::from_millis(var("MAX_LATENCY_MS", 6000)?),
-            stream_cushion: Duration::from_millis(var("STREAM_CUSHION_MS", 2000)?),
+            max_latency: Duration::from_millis(var("MAX_LATENCY_MS", 7500)?),
+            stream_cushion: Duration::from_millis(var("STREAM_CUSHION_MS", 4000)?),
             audio_priority: env::var("AUDIO_PRIORITY")
                 .ok()
                 .filter(|v| !v.trim().is_empty())

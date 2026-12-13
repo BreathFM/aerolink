@@ -4,6 +4,7 @@
 mod config;
 mod hub;
 mod player;
+mod playout;
 mod priority;
 mod protocol;
 mod rest;
@@ -116,7 +117,7 @@ fn main() {
         Ok(priority::AudioPriority::Normal) => {}
         Ok(reached) => info!("Audio threads run with {reached} priority"),
         Err(e) => warn!(
-            "Audio priority: {e}. Other busy programs can delay the audio; in Docker add `cap_add: [SYS_NICE]`"
+            "Audio priority: {e}. Other busy programs can delay the audio; in Docker add `ulimits: {{rtprio: 10, nice: 30}}`"
         ),
     }
 
