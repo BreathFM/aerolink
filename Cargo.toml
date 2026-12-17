@@ -15,7 +15,7 @@ axum = { version = "0.8", features = ["ws"] }
 reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls"] }
 async-trait = "0.1"
 opus2 = "0.4"
-rubato = "0.16"
+rubato = "5.1"
 futures-util = "0.3"
 bytes = "1"
 flume = "0.11"
